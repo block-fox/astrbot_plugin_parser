@@ -2,9 +2,9 @@ name: astrbot_plugin_parser
 display_name: 万能解析
 desc: 高性能低耦合的万能链接解析器。支持B站、抖音、tiktok、微博、小红书、快手、油管、X...
 help: 略
-version: v2.2.0
+version: v2.2.0-onebot.1
 author: 饰乐
-repo: https://github.com/Zhalstar/astrbot_plugin_parser
+repo: https://github.com/block-fox/astrbot_plugin_parser
 astrbot_version: ">=4.29.4"
 views:
   - name: parser

@@ -139,6 +139,12 @@
                 },
                 "default": 2
             },
+            "onebot_media_base_url": {
+                "description": "OneBot 媒体下载地址",
+                "hint": "OneBot 客户端与 AstrBot 分开部署时，填入客户端可访问的 AstrBot 面板根地址。视频和文件将通过临时链接传输。",
+                "type": "string",
+                "default": ""
+            },
             "audio_to_file": {
                 "description": "音频以文件形式上传",
                 "hint": "是否将解析到的音频文件用文件形式上传，而不是语音形式",

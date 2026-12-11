@@ -7,6 +7,9 @@ import pytest
 
 from astrbot.core.message.components import Image, Nodes, Plain, Video
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
+from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
+    AiocqhttpMessageEvent,
+)
 from data.plugins.astrbot_plugin_parser.core import sender as sender_module
 from data.plugins.astrbot_plugin_parser.core.exception import ParseException
 from data.plugins.astrbot_plugin_parser.core.models import (
@@ -341,6 +344,47 @@ async def test_card_and_video_at_forward_threshold_use_nodes(
     assert isinstance(nodes, Nodes)
     assert [node.name for node in nodes.nodes] == ["Test", "Test"]
     assert [node.content[0].__class__ for node in nodes.nodes] == [Image, Video]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forward", [False, True])
+async def test_remote_onebot_video_sends_download_url(
+    make_parser_config, monkeypatch, tmp_path, forward
+):
+    config = make_parser_config("bilibili")
+    config.send.onebot_media_base_url = "https://astrbot.example/"
+    sender = sender_module.MessageSender(config, ParserService(config))
+    video_path = tmp_path / "video.mp4"
+    video_path.write_bytes(b"video")
+    monkeypatch.setattr(
+        sender_module, "transcode_video_audio_to_lc", AsyncMock(return_value=video_path)
+    )
+    register = AsyncMock(return_value="video-token")
+    monkeypatch.setattr(sender_module.file_token_service, "register_file", register)
+
+    result = ParseResult(
+        Platform("bilibili", "B站"),
+        send_groups=[
+            SendGroup(
+                contents=[VideoContent(MediaSource.from_path(video_path))],
+                forward=forward,
+            )
+        ],
+    )
+    event = Mock(spec=AiocqhttpMessageEvent)
+    event.get_self_id.return_value = "12345"
+    event.chain_result.side_effect = lambda chain: chain
+    assert await sender.send_parse_result(event, result)
+
+    register.assert_awaited_once_with(str(video_path), single_use=False)
+    [segment] = event.send.call_args.args[0]
+    if forward:
+        payload = await segment.to_dict()
+        [video] = payload["messages"][0]["data"]["content"]
+    else:
+        video = await AiocqhttpMessageEvent._from_segment_to_dict(segment)
+    assert video["type"] == "video"
+    assert video["data"]["file"] == "https://astrbot.example/api/file/video-token"
 
 
 @pytest.mark.asyncio

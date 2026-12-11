@@ -8,6 +8,7 @@ import botpy.message
 from botpy.http import Route
 
 from astrbot.api import logger
+from astrbot.core import file_token_service
 from astrbot.core.message.components import (
     BaseMessageComponent,
     File,
@@ -149,7 +150,12 @@ class MessageSender:
         except Exception as exc:
             logger.warning("Failed to recall parser search candidates: %s", exc)
 
-    def _to_file_uri(self, path: Path) -> str:
+    @staticmethod
+    async def _file_source(path: Path, media_base_url: str) -> str:
+        if media_base_url:
+            # Leave the token usable for range requests and download retries.
+            token = await file_token_service.register_file(str(path), single_use=False)
+            return f"{media_base_url}/api/file/{token}"
         if not path.is_absolute():
             path = path.resolve()
         return path.as_uri()
@@ -157,10 +163,6 @@ class MessageSender:
     @staticmethod
     def _image_from_path(path: Path) -> Image:
         return Image.fromFileSystem(str(path))
-
-    @staticmethod
-    def _video_from_path(path: Path) -> Video:
-        return Video.fromFileSystem(str(path))
 
     @staticmethod
     def _record_from_path(path: Path) -> Record:
@@ -182,6 +184,7 @@ class MessageSender:
         contents,
         *,
         render_card: bool,
+        media_base_url: str,
     ) -> list[BaseMessageComponent]:
         """Build chat segments in send order, skipping failed attachments.
 
@@ -189,6 +192,7 @@ class MessageSender:
             result: Parsed content containing the media sources.
             contents: The parser's ordered content.
             render_card: Whether to prepend the result preview card.
+            media_base_url: AstrBot download base URL for a remote OneBot client.
 
         Returns:
             The prepared chat segments, including optional failure notices.
@@ -248,15 +252,16 @@ class MessageSender:
                             segs.append(Plain(cont.alt))
                     case VideoContent() | DynamicContent():
                         path = await transcode_video_audio_to_lc(path)
-                        segs.append(self._video_from_path(path))
-                    case AudioContent():
-                        segs.append(
-                            File(name=path.name, file=self._to_file_uri(path))
-                            if self.cfg.send.audio_to_file
-                            else self._record_from_path(path)
-                        )
-                    case FileContent():
-                        segs.append(File(name=path.name, file=self._to_file_uri(path)))
+                        if media_base_url:
+                            source = await self._file_source(path, media_base_url)
+                            segs.append(Video.fromURL(source))
+                        else:
+                            segs.append(Video.fromFileSystem(str(path)))
+                    case AudioContent() if not self.cfg.send.audio_to_file:
+                        segs.append(self._record_from_path(path))
+                    case AudioContent() | FileContent():
+                        source = await self._file_source(path, media_base_url)
+                        segs.append(File(name=path.name, file=source))
             except Exception:
                 logger.exception("Failed to prepare parser media segment for %s", path)
                 if self.cfg.send.show_download_fail_tip:
@@ -331,6 +336,11 @@ class MessageSender:
         groups = result.send_groups or [
             SendGroup(contents=list(self._iter_contents(result)))
         ]
+        media_base_url = ""
+        if isinstance(event, AiocqhttpMessageEvent):
+            media_base_url = (self.cfg.send.onebot_media_base_url or "").strip().rstrip(
+                "/"
+            )
         delivery_chains: list[tuple[bool | None, list[list[BaseMessageComponent]]]] = []
         for index, group in enumerate(groups):
             render_card = (
@@ -339,7 +349,10 @@ class MessageSender:
                 else index == 0 and self.cfg.send.render_card
             )
             segs = await self._build_segments(
-                result, group.contents, render_card=render_card
+                result,
+                group.contents,
+                render_card=render_card,
+                media_base_url=media_base_url,
             )
             chains: list[list[BaseMessageComponent]] = []
             chain: list[BaseMessageComponent] = []

@@ -49,7 +49,9 @@ def make_parser_config(tmp_path: Path) -> Callable[..., PluginConfig]:
                 timeout=60,
                 recall_results=True,
             ),
-            send=SimpleNamespace(render_card=False, forward_threshold=4),
+            send=SimpleNamespace(
+                render_card=False, forward_threshold=4, onebot_media_base_url=""
+            ),
             parser=SimpleNamespace(**{name: SimpleNamespace(**settings)}),
         )
         config.get_cookies = MethodType(PluginConfig.get_cookies, config)
