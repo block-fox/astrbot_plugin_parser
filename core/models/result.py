@@ -66,6 +66,10 @@ class SendGroup:
     """Force or skip merged forwarding, or use the configured threshold when None."""
     render_card: bool | None = None
     """Include or skip the preview card, or use the sender default when None."""
+    copy_card_text: bool = False
+    """Include a copyable text node following the preview card."""
+    label: str = ""
+    """Send this label before the group's attachment."""
 
 
 @dataclass(repr=False, slots=True)

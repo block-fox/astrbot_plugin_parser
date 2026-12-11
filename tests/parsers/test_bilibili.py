@@ -14,13 +14,17 @@ from bilibili_api.video import (
     AudioStreamDownloadURL,
     MP4StreamDownloadURL,
     Video,
+    VideoCodecs,
     VideoDownloadURLDataDetecter,
+    VideoQuality,
     VideoStreamDownloadURL,
 )
 
 from data.plugins.astrbot_plugin_parser.core.exception import DownloadException
 from data.plugins.astrbot_plugin_parser.core.models import MediaSource
 from data.plugins.astrbot_plugin_parser.core.parsers.bilibili import BilibiliParser
+from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.parser import VideoStreams
+from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.video import PageInfo
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
     CASES,
@@ -205,6 +209,7 @@ async def test_bv_url_selects_requested_part(
             output_path=tmp_path / f"{bvid}-2.mp4",
             video_backups=(backup_url,),
             audio_backups=(audio_backup,),
+            parallel=True,
         )
     if mode == "html5-fallback":
         get_download_url.assert_awaited_once_with(page_index=1, html5=True)
@@ -212,6 +217,7 @@ async def test_bv_url_selects_requested_part(
             mobile_url,
             file_name=f"{bvid}-2.mp4",
             backup_urls=(mobile_backup,),
+            parallel=True,
         )
         assert video.url == mobile_url
     elif mode == "mp4":
@@ -221,6 +227,7 @@ async def test_bv_url_selects_requested_part(
             video_url,
             file_name=f"{bvid}-2.mp4",
             backup_urls=(backup_url,),
+            parallel=True,
         )
     else:
         get_download_url.assert_not_awaited()
@@ -282,6 +289,35 @@ async def test_dash_backups_use_raw_playurl_for_each_stream(make_parser, monkeyp
         (video_url, video_backup),
         (audio_url, audio_backup),
     )
+
+
+@pytest.mark.asyncio
+async def test_video_variants_share_audio_and_report_selected_quality(
+    make_parser, monkeypatch, downloader
+):
+    parser = make_parser(
+        BilibiliParser, video_quality="_4K", video_low_quality="_1080P",
+        video_codec_list=["AVC"],
+    )
+    video = SimpleNamespace(get_download_url=AsyncMock(return_value={}))
+    audio = ("https://cdn.example/audio.m4s",)
+    select = Mock(side_effect=[
+        VideoStreams(("https://cdn.example/high.m4s",), audio, VideoQuality._4K, VideoCodecs.AVC),
+        VideoStreams(("https://cdn.example/low.m4s",), audio, VideoQuality._1080P, VideoCodecs.AVC),
+    ])
+    monkeypatch.setattr(parser, "_select_streams", select)
+    create_source = Mock(return_value=MediaSource.from_path(parser.cfg.temp_dir / "video.mp4"))
+    monkeypatch.setattr(parser, "_variant_source", create_source)
+    page = PageInfo(index=0, title="Sample", duration=30, timestamp=1700000000)
+
+    variants = await parser._video_variants(video, "BV1ExampleAA", page, None)
+
+    video.get_download_url.assert_awaited_once_with(page_index=0)
+    assert [call.args[1] for call in select.call_args_list] == [VideoQuality._4K, VideoQuality._1080P]
+    assert [label for label, _ in variants] == ["高清版视频（4K 超高清）", "低清版视频（1080P 全高清）"]
+    downloader.download.assert_called_once_with(audio[0], default_suffix=".m4a", backup_urls=())
+    assert all(call.args[2] is downloader.download.return_value for call in create_source.call_args_list)
+    assert create_source.call_args_list[0].args[1] != create_source.call_args_list[1].args[1]
 
 
 @pytest.mark.asyncio

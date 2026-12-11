@@ -1,8 +1,9 @@
 """Download media over HTTP using aiohttp."""
 
-from asyncio import ensure_future, gather
+from asyncio import Semaphore, create_task, ensure_future, gather
 from functools import partial
 from pathlib import Path
+from re import fullmatch
 from tempfile import TemporaryDirectory
 
 import aiofiles
@@ -46,6 +47,7 @@ class AiohttpDownloader(BaseDownloader):
             else ClientTimeout(total=config.network.download_timeout)
         )
         self._client: ClientSession | None = None
+        self._range_slots = Semaphore(8)
 
     @property
     def client(self) -> ClientSession:
@@ -72,6 +74,7 @@ class AiohttpDownloader(BaseDownloader):
         headers: dict[str, str] | None = None,
         backup_urls: tuple[str, ...] = (),
         retries: int | None = None,
+        parallel: bool = False,
     ) -> MediaSource:
         """Create a deferred download for a direct media URL.
 
@@ -82,6 +85,7 @@ class AiohttpDownloader(BaseDownloader):
             headers: Request headers that replace downloader defaults.
             backup_urls: Alternate URLs in preference order.
             retries: Retry limit, defaulting to the configured network limit.
+            parallel: Use byte ranges for sufficiently large objects when supported.
 
         Returns:
             The media source for the cached file.
@@ -90,7 +94,10 @@ class AiohttpDownloader(BaseDownloader):
         return download_http(
             url,
             self.cfg.temp_dir,
-            partial(self._download_once, headers=request_headers),
+            partial(
+                self._download_parallel if parallel else self._download_once,
+                headers=request_headers,
+            ),
             file_name=file_name,
             default_suffix=default_suffix,
             retries=self.cfg.network.download_retry_times
@@ -99,6 +106,75 @@ class AiohttpDownloader(BaseDownloader):
             retryable_errors=(ClientError, TimeoutError),
             backup_urls=backup_urls,
         )
+
+    async def _download_parallel(
+        self, url: str, path: Path, *, headers: dict[str, str]
+    ) -> str | None:
+        """Fetch large, range-capable objects in up to four parallel pieces."""
+        range_headers = {**headers, "Accept-Encoding": "identity"}
+        try:
+            async with self.client.get(
+                url, headers={**range_headers, "Range": "bytes=0-0"}
+            ) as response:
+                match = fullmatch(
+                    r"bytes 0-0/(\d+)", response.headers.get("Content-Range", "")
+                )
+                if response.status != 206 or match is None:
+                    raise ClientError("CDN did not honor the byte-range probe")
+                size = int(match[1])
+                if size > self.cfg.max_size:
+                    raise SizeLimitException
+                if size < 8 * 1024 * 1024:
+                    raise ClientError("Media is small enough for a single download")
+                content_type = response.headers.get("Content-Type")
+                etag = response.headers.get("ETag")
+                if etag and not etag.startswith("W/"):
+                    range_headers["If-Range"] = etag
+
+            async with aiofiles.open(path, "wb") as file:
+                await file.truncate(size)
+            part_size = (size + 3) // 4
+            tasks = [
+                create_task(
+                    self._download_range(
+                        url, path, range_headers, start, min(start + part_size, size), size
+                    )
+                )
+                for start in range(0, size, part_size)
+            ]
+            try:
+                await gather(*tasks)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await gather(*tasks, return_exceptions=True)
+            return content_type
+        except (ClientError, TimeoutError):
+            return await self._download_once(url, path, headers=headers)
+
+    async def _download_range(
+        self, url: str, path: Path, headers: dict[str, str], start: int, stop: int, size: int
+    ) -> None:
+        async with self._range_slots, self.client.get(
+            url, headers={**headers, "Range": f"bytes={start}-{stop - 1}"}
+        ) as response:
+            if (
+                response.status != 206
+                or response.headers.get("Content-Range") != f"bytes {start}-{stop - 1}/{size}"
+                or response.headers.get("Content-Encoding", "identity").lower() != "identity"
+            ):
+                raise ClientError("CDN returned an unexpected byte range")
+            async with aiofiles.open(path, "r+b") as file:
+                await file.seek(start)
+                remaining = stop - start
+                async for chunk in response.content.iter_chunked(1024 * 1024):
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise ClientError("CDN sent extra bytes in the range")
+                    await file.write(chunk)
+                if remaining:
+                    raise ClientError("CDN returned an incomplete byte range")
 
     async def _download_once(
         self, url: str, path: Path, *, headers: dict[str, str]
@@ -183,6 +259,8 @@ class AiohttpDownloader(BaseDownloader):
         headers: dict[str, str] | None = None,
         video_backups: tuple[str, ...] = (),
         audio_backups: tuple[str, ...] = (),
+        parallel: bool = False,
+        audio_source: MediaSource | None = None,
     ) -> Path:
         """Download and merge separate video and audio streams.
 
@@ -193,6 +271,8 @@ class AiohttpDownloader(BaseDownloader):
             headers: Request headers for both streams.
             video_backups: Alternate URLs for the video stream.
             audio_backups: Alternate URLs for the audio stream.
+            parallel: Use byte ranges for the video track when supported.
+            audio_source: Existing deferred audio shared by different qualities.
 
         Returns:
             Path to the merged media.
@@ -208,10 +288,11 @@ class AiohttpDownloader(BaseDownloader):
                     file_name=str(staging_dir / f"video-{video_name}"),
                     headers=headers,
                     backup_urls=video_backups,
+                    parallel=parallel,
                 )
             )
             audio = ensure_future(
-                self.download(
+                audio_source or self.download(
                     a_url,
                     file_name=str(staging_dir / f"audio-{audio_name}"),
                     headers=headers,

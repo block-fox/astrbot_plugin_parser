@@ -1,5 +1,6 @@
 """Test how chat delivery handles individual attachment failures."""
 
+from asyncio import Event, create_task, wait_for
 from typing import cast
 from unittest.mock import AsyncMock, Mock
 
@@ -409,6 +410,61 @@ async def test_remote_onebot_video_uses_a_standalone_group_message(
             }
         ],
     }
+
+
+@pytest.mark.asyncio
+async def test_bilibili_sends_preview_while_both_videos_are_loading(
+    make_parser_config, monkeypatch, tmp_path
+):
+    config = make_parser_config("bilibili")
+    config.send.render_card = True
+    sender = sender_module.MessageSender(config, ParserService(config))
+    card = tmp_path / "card.png"
+    card.write_bytes(b"card")
+    monkeypatch.setattr(sender.renderer, "render_card", AsyncMock(return_value=card))
+    monkeypatch.setattr(sender_module, "transcode_video_audio_to_lc", AsyncMock(side_effect=lambda path: path))
+
+    high_started, low_started, preview_sent, release = (Event() for _ in range(4))
+
+    def video(name, started):
+        async def load():
+            started.set()
+            await release.wait()
+            path = tmp_path / f"{name}.mp4"
+            path.write_bytes(b"video")
+            return path
+
+        return VideoContent(MediaSource(load))
+
+    result = ParseResult(
+        Platform("bilibili", "B站"), title="视频标题", text="视频简介",
+        send_groups=[
+            SendGroup(forward=True, copy_card_text=True),
+            SendGroup([video("high", high_started)], forward=False, label="高清版视频（4K）"),
+            SendGroup([video("low", low_started)], forward=False, label="低清版视频（1080P）"),
+        ],
+    )
+    event = Mock(spec=AiocqhttpMessageEvent)
+    event.get_self_id.return_value = "12345"
+    event.chain_result.side_effect = lambda chain: chain
+
+    async def send(chain):
+        if isinstance(chain[0], Nodes):
+            preview_sent.set()
+
+    event.send.side_effect = send
+    delivery = create_task(sender.send_parse_result(event, result))
+    try:
+        for ready in (high_started, low_started, preview_sent):
+            await wait_for(ready.wait(), 3)
+    finally:
+        release.set()
+        assert await wait_for(delivery, 3)
+    preview, high_label, high, low_label, low = [args[0][0] for args, _ in event.send.call_args_list]
+    assert isinstance(preview.nodes[0].content[0], Image)
+    assert preview.nodes[1].content[0].text == "视频标题\n\n视频简介"
+    assert high_label.text == "高清版视频（4K）：" and high.file.endswith("/high.mp4")
+    assert low_label.text == "低清版视频（1080P）：" and low.file.endswith("/low.mp4")
 
 
 @pytest.mark.asyncio

@@ -276,6 +276,14 @@
                         ],
                         "default": "_720P"
                     },
+                    "video_low_quality": {
+                        "description": "低清版视频画质",
+                        "hint": "同时发送两档视频时使用。将根据当前视频可用画质选择更低的一档。",
+                        "type": "string",
+                        "options": ["OFF", "_360P", "_480P", "_720P", "_1080P"],
+                        "labels": ["关闭", "360P 流畅", "480P 标清", "720P 高清", "1080P 全高清"],
+                        "default": "OFF"
+                    },
                     "block_pcdn": {
                         "description": "屏蔽 P/MCDN",
                         "hint": "剔除B站返回的PCDN、MCDN节点链接，提升下载速度",

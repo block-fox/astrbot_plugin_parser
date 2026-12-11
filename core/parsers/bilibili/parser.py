@@ -1,4 +1,7 @@
+from asyncio import gather, timeout
 from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
 from re import Match
 from sys import platform as sys_platform
 from typing import ClassVar
@@ -38,6 +41,7 @@ from .api import BilibiliApiClient
 from .common import VIDEO_BASE_URL, WEB_BASE_URL
 from .dynamic import DynamicData, DynamicInfo
 from .login import BilibiliLogin
+from .video import AIConclusion, PageInfo, VideoInfo
 
 BLOCKED_PCDN_DOMAINS = (
     "mcdn.bilivideo.com",
@@ -52,6 +56,26 @@ _VIDEO_PAGE_QUERY = (
     r"/?(?:\?(?:[^&#\s<>\"'()\[\]，。；！？）】》」』]*&)*?"
     r"p=(?P<page_num>[0-9]{1,3})(?=$|[&#\s<>\"'()\[\]，。；！？）】》」』]))?"
 )
+
+_QUALITY_LABELS = {
+    VideoQuality._360P: "360P 流畅",
+    VideoQuality._480P: "480P 标清",
+    VideoQuality._720P: "720P 高清",
+    VideoQuality._1080P: "1080P 全高清",
+    VideoQuality._1080P_PLUS: "1080P+ 增强版",
+    VideoQuality._1080P_60: "1080P 60帧",
+    VideoQuality._4K: "4K 超高清",
+    VideoQuality._8K: "8K 超高清",
+    VideoQuality.AI_REPAIR: "AI 修复",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class VideoStreams:
+    video: tuple[str, ...]
+    audio: tuple[str, ...] = ()
+    quality: VideoQuality | None = None
+    codec: VideoCodecs | None = None
 
 
 def _is_pcdn_url(url: str) -> bool:
@@ -117,6 +141,9 @@ class BilibiliParser(BaseParser):
 
         self.video_quality = getattr(
             VideoQuality, str(self.mycfg.video_quality).upper(), VideoQuality._720P
+        )
+        self.video_low_quality = getattr(
+            VideoQuality, str(getattr(self.mycfg, "video_low_quality", "")).upper(), None
         )
         self.video_codecs = [
             getattr(VideoCodecs, str(c).upper(), VideoCodecs.AVC)
@@ -304,8 +331,6 @@ class BilibiliParser(BaseParser):
             page_num (int): 页码
         """
 
-        from .video import AIConclusion, VideoInfo
-
         video = await self._get_video(bvid=bvid, avid=avid)
         # 转换为 msgspec struct
         video_info = convert(await video.get_info(), VideoInfo)
@@ -323,16 +348,18 @@ class BilibiliParser(BaseParser):
         # 处理分 p
         page_info = video_info.extract_info_with_page(page_num)
 
-        ai_summary = ""
-        if video.credential.has_sessdata():
-            with suppress(Exception):
-                cid = await video.get_cid(page_info.index)
-                ai_conclusion = await video.get_ai_conclusion(cid)
-                ai_conclusion = convert(ai_conclusion, AIConclusion)
-                ai_summary = ai_conclusion.summary
-
         url = f"{VIDEO_BASE_URL}/{video_info.bvid}"
         url += f"?p={page_info.index + 1}" if page_info.index > 0 else ""
+
+        cover = (
+            self.downloader.download(page_info.cover, default_suffix=".jpg")
+            if page_info.cover
+            else None
+        )
+        ai_summary, variants = await gather(
+            self._video_summary(video, page_info.index),
+            self._video_variants(video, video_info.bvid, page_info, cover),
+        )
 
         # Fetch signed playback URLs when the media is requested.
         async def download_video():
@@ -350,7 +377,10 @@ class BilibiliParser(BaseParser):
             if not audio_urls:
                 source.url = v_url
                 return await self.downloader.download(
-                    v_url, file_name=output_path.name, backup_urls=video_urls[1:]
+                    v_url,
+                    file_name=output_path.name,
+                    backup_urls=video_urls[1:],
+                    parallel=True,
                 )
             try:
                 return await self.downloader.download_av_and_merge(
@@ -359,6 +389,7 @@ class BilibiliParser(BaseParser):
                     output_path=output_path,
                     video_backups=video_urls[1:],
                     audio_backups=audio_urls[1:],
+                    parallel=True,
                 )
             except DownloadLimitException:
                 raise
@@ -386,6 +417,7 @@ class BilibiliParser(BaseParser):
                     candidates[0],
                     file_name=output_path.name,
                     backup_urls=candidates[1:],
+                    parallel=True,
                 )
                 source.url = candidates[0]
                 return path
@@ -396,15 +428,16 @@ class BilibiliParser(BaseParser):
             width, height = dimension.width, dimension.height
             if width is not None and height is not None and min(width, height) > 0:
                 dimensions = (width, height)
-        video_content = VideoContent(
-            source,
-            cover=self.downloader.download(page_info.cover, default_suffix=".jpg")
-            if page_info.cover
-            else None,
-            duration=page_info.duration,
-            title=page_info.part_title or "",
-            dimensions=dimensions,
-        )
+        if not variants:
+            variants = [
+                ("", VideoContent(
+                    source,
+                    cover=cover,
+                    duration=page_info.duration,
+                    title=page_info.part_title or "",
+                    dimensions=dimensions,
+                ))
+            ]
 
         return self.result(
             url=url,
@@ -412,9 +445,99 @@ class BilibiliParser(BaseParser):
             timestamp=page_info.timestamp,
             text=text,
             author=author,
-            contents=[video_content],
+            contents=[content for _, content in variants],
+            send_groups=[
+                SendGroup(forward=True, copy_card_text=True),
+                *(
+                    SendGroup(contents=[content], forward=False, label=label)
+                    for label, content in variants
+                ),
+            ],
             extra={"info": ai_summary} if ai_summary else {},
         )
+
+    @staticmethod
+    async def _video_summary(video: Video, page_index: int) -> str:
+        if video.credential.has_sessdata():
+            with suppress(Exception):
+                async with timeout(4):
+                    cid = await video.get_cid(page_index)
+                    conclusion = await video.get_ai_conclusion(cid)
+                    return convert(conclusion, AIConclusion).summary
+        return ""
+
+    async def _video_variants(
+        self, video: Video, bvid: str, page: PageInfo, cover: MediaSource | None
+    ) -> list[tuple[str, VideoContent]]:
+        low_limit = self.video_low_quality
+        if low_limit is None or page.duration > self.cfg.max_duration:
+            return []
+        try:
+            data = await video.get_download_url(page_index=page.index)
+            high = self._select_streams(data, self.video_quality)
+        except Exception:
+            logger.warning("Bilibili quality selection failed for %s", bvid, exc_info=True)
+            return []
+
+        selected = [("高清版视频", high)]
+        if high.quality is not None:
+            lower_qualities = [
+                q for q in VideoQuality
+                if q.value < high.quality.value and q.value <= low_limit.value
+            ]
+            if lower_qualities:
+                with suppress(DownloadException):
+                    low = self._select_streams(
+                        data, max(lower_qualities, key=lambda q: q.value)
+                    )
+                    if low.quality is not None and low.video != high.video:
+                        selected.append(("低清版视频", low))
+
+        variants: list[tuple[str, VideoContent]] = []
+        audio_sources: dict[tuple[str, ...], MediaSource] = {}
+        for label, streams in selected:
+            if streams.audio and streams.audio not in audio_sources:
+                audio_sources[streams.audio] = self.downloader.download(
+                    streams.audio[0], default_suffix=".m4a", backup_urls=streams.audio[1:]
+                )
+            quality_id = streams.quality.value if streams.quality else "mp4"
+            codec_id = streams.codec.name.lower() if streams.codec else "native"
+            output = self.cfg.temp_dir / f"{bvid}-{page.index + 1}-{quality_id}-{codec_id}.mp4"
+            source = self._variant_source(streams, output, audio_sources.get(streams.audio))
+            if streams.quality:
+                quality = _QUALITY_LABELS.get(streams.quality, streams.quality.name)
+                label = f"{label}（{quality}）"
+            else:
+                label = "视频"
+            content = VideoContent(
+                source, cover=cover, duration=page.duration, title=page.part_title or ""
+            )
+            variants.append((label, content))
+        return variants
+
+    def _variant_source(
+        self, streams: VideoStreams, output: Path, audio: MediaSource | None
+    ) -> MediaSource:
+        async def download() -> Path:
+            if output.is_file():
+                return output
+            if audio is not None:
+                return await self.downloader.download_av_and_merge(
+                    streams.video[0],
+                    streams.audio[0],
+                    output_path=output,
+                    video_backups=streams.video[1:],
+                    parallel=True,
+                    audio_source=audio,
+                )
+            return await self.downloader.download(
+                streams.video[0],
+                file_name=output.name,
+                backup_urls=streams.video[1:],
+                parallel=True,
+            )
+
+        return MediaSource(download)
 
     async def parse_dynamic(self, dynamic_id: int) -> ParseResult:
         """Fetch a Bilibili dynamic post and resolve its content.
@@ -696,17 +819,22 @@ class BilibiliParser(BaseParser):
             page_index (int): 页索引 = 页码 - 1
         """
 
+        if video is None:
+            video = await self._get_video(bvid=bvid, avid=avid)
+
+        download_url_data = await video.get_download_url(page_index=page_index)
+        streams = self._select_streams(download_url_data, self.video_quality)
+        return streams.video, streams.audio
+
+    def _select_streams(
+        self, download_url_data: dict, quality: VideoQuality
+    ) -> VideoStreams:
         from bilibili_api.video import (
             AudioStreamDownloadURL,
             VideoDownloadURLDataDetecter,
             VideoStreamDownloadURL,
         )
 
-        if video is None:
-            video = await self._get_video(bvid=bvid, avid=avid)
-
-        # 获取下载数据
-        download_url_data = await video.get_download_url(page_index=page_index)
         source = download_url_data.get("video_info") or download_url_data
         dash = source.get("dash") or {}
         # Normalize hvc1 streams so bilibili-api can recognize them as HEV.
@@ -716,7 +844,7 @@ class BilibiliParser(BaseParser):
                 video_data["codecs"] = f"hev,{codecs}"
         detecter = VideoDownloadURLDataDetecter(download_url_data)
         streams = detecter.detect_best_streams(
-            video_max_quality=self.video_quality,
+            video_max_quality=quality,
             codecs=self.video_codecs,
             no_dolby_video=True,
             no_hdr=True,
@@ -726,7 +854,10 @@ class BilibiliParser(BaseParser):
         video_stream = streams[0]
         filter_pcdn = bool(getattr(self.mycfg, "block_pcdn", False))
         if isinstance(video_stream, MP4StreamDownloadURL):
-            return _stream_urls(video_stream, source.get("durl") or [], filter_pcdn), ()
+            urls = _stream_urls(video_stream, source.get("durl") or [], filter_pcdn)
+            if not urls:
+                raise DownloadException("未找到视频下载地址")
+            return VideoStreams(urls)
         if not isinstance(video_stream, VideoStreamDownloadURL):
             raise DownloadException("未找到可下载的视频流")
         logger.debug(
@@ -734,13 +865,22 @@ class BilibiliParser(BaseParser):
         )
 
         video_urls = _stream_urls(video_stream, dash.get("video") or [], filter_pcdn)
+        if not video_urls:
+            raise DownloadException("未找到视频下载地址")
         audio_stream = streams[1] if len(streams) > 1 else None
         if not isinstance(audio_stream, AudioStreamDownloadURL):
-            return video_urls, ()
+            return VideoStreams(
+                video_urls, quality=video_stream.video_quality, codec=video_stream.video_codecs
+            )
         logger.debug(f"音频流质量: {audio_stream.audio_quality.name}")
         audio_entries = list(dash.get("audio") or [])
         flac_audio = (dash.get("flac") or {}).get("audio")
         if flac_audio:
             audio_entries.append(flac_audio)
         audio_entries.extend((dash.get("dolby") or {}).get("audio") or [])
-        return video_urls, _stream_urls(audio_stream, audio_entries, filter_pcdn)
+        return VideoStreams(
+            video_urls,
+            _stream_urls(audio_stream, audio_entries, filter_pcdn),
+            video_stream.video_quality,
+            video_stream.video_codecs,
+        )

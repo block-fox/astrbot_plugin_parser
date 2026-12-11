@@ -15,6 +15,50 @@ from data.plugins.astrbot_plugin_parser.core.exception import DownloadException
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_range", [False, True])
+async def test_parallel_download_reassembles_ranges_or_falls_back(
+    make_parser_config, invalid_range
+):
+    payload = bytes(range(251)) * 35_000
+    requested = []
+
+    async def respond(request):
+        header = request.headers.get("Range")
+        requested.append(header)
+        if header is None:
+            return web.Response(body=payload)
+        start, end = map(int, header.removeprefix("bytes=").split("-"))
+        if invalid_range and start > 0:
+            return web.Response(status=206, body=b"wrong range")
+        return web.Response(
+            status=206,
+            body=payload[start : end + 1],
+            headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+        )
+
+    app = web.Application()
+    app.router.add_get("/video", respond)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    downloader = AiohttpDownloader(make_parser_config("bilibili"))
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        path = await downloader.download(
+            f"http://127.0.0.1:{port}/video", file_name="video.mp4", parallel=True
+        )
+        assert path.read_bytes() == payload
+        assert requested[0] == "bytes=0-0"
+        if invalid_range:
+            assert requested[-1] is None
+        else:
+            assert len(requested) == 5 and None not in requested
+    finally:
+        await downloader.close()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_stream_rotates_nodes_and_only_caches_complete_response(
     tmp_path, monkeypatch, make_parser_config
 ):

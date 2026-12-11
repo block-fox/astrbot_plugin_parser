@@ -1,6 +1,7 @@
 """Deliver parsed results to chat."""
 
 import base64
+from asyncio import create_task, gather
 from contextlib import aclosing
 from itertools import groupby
 from pathlib import Path
@@ -340,6 +341,74 @@ class MessageSender:
 
         return meta
 
+    def _copyable_card_text(self, result: ParseResult) -> str:
+        author = result.author.name if result.author else ""
+        timestamp = result.formatted_datetime()
+        byline = " · ".join(filter(None, (author, timestamp)))
+        return "\n\n".join(
+            filter(None, (result.title, byline, result.text, result.extra_info))
+        )
+
+    async def _send_preview_and_videos(
+        self,
+        event: AstrMessageEvent,
+        result: ParseResult,
+        groups: list[SendGroup],
+        media_base_url: str,
+    ) -> bool:
+        preview, *videos = groups
+        video_tasks = [
+            create_task(
+                self._build_segments(
+                    result, group.contents, render_card=False, media_base_url=media_base_url
+                )
+            )
+            for group in videos
+        ]
+        try:
+            preview_segments = await self._build_segments(
+                result,
+                preview.contents,
+                render_card=self.cfg.send.render_card,
+                media_base_url=media_base_url,
+            )
+            chains = [[segment] for segment in preview_segments]
+            if copyable_text := self._copyable_card_text(result):
+                chains.append([Plain(copyable_text)])
+            preview_chains = self._merge_chains_if_needed(
+                event, chains, True, node_name=result.platform.display_name
+            )
+            all_sent = await self._send_chains(event, preview_chains)
+
+            for group, task in zip(videos, video_tasks, strict=True):
+                segments = await task
+                if not segments:
+                    continue
+                chains = [[segment] for segment in segments]
+                if group.label:
+                    chains.insert(0, [Plain(group.label + "：")])
+                sent = await self._send_chains(event, chains)
+                all_sent = all_sent and sent
+            return all_sent
+        finally:
+            for task in video_tasks:
+                if not task.done():
+                    task.cancel()
+            await gather(*video_tasks, return_exceptions=True)
+
+    async def _send_chains(
+        self, event: AstrMessageEvent, chains: list[list[BaseMessageComponent]]
+    ) -> bool:
+        all_sent = True
+        for chain in chains:
+            try:
+                await event.send(event.chain_result(chain))
+            except Exception as exc:
+                seg_meta = self._collect_seg_meta(chain)
+                logger.error(f"Failed to send parser result: {exc}, segments={seg_meta}")
+                all_sent = False
+        return all_sent
+
     async def send_parse_result(
         self,
         event: AstrMessageEvent,
@@ -352,6 +421,10 @@ class MessageSender:
         if isinstance(event, AiocqhttpMessageEvent):
             media_base_url = (self.cfg.send.onebot_media_base_url or "").strip().rstrip(
                 "/"
+            )
+        if groups[0].copy_card_text:
+            return await self._send_preview_and_videos(
+                event, result, groups, media_base_url
             )
         delivery_chains: list[tuple[bool | None, list[list[BaseMessageComponent]]]] = []
         for index, group in enumerate(groups):
@@ -407,13 +480,6 @@ class MessageSender:
                 # Some remote OneBot clients, including SnowLuma, reject video nodes.
                 send_video_separately=bool(media_base_url),
             )
-            for chain in chains:
-                try:
-                    await event.send(event.chain_result(chain))
-                except Exception as e:
-                    seg_meta = self._collect_seg_meta(chain)
-                    logger.error(
-                        f"Failed to send parser result: {e}, segments={seg_meta}"
-                    )
-                    all_sent = False
+            sent = await self._send_chains(event, chains)
+            all_sent = all_sent and sent
         return all_sent
