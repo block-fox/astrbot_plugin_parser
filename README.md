@@ -84,7 +84,7 @@ _✨ 万能解析 ✨_
 
 首次初始化默认启用 B 站、抖音、快手、小红书、小黑盒、微博、知乎、微信公众号和 GitHub。其他平台可在 AstrBot 插件设置的「解析器」列表中按需启用，保存后重新加载插件。
 
-OneBot 客户端与 AstrBot 分开部署时，在「发送配置」的「OneBot 媒体下载地址」中填写客户端能访问的 AstrBot 面板根地址，例如 `https://astrbot.example.com`。客户端会通过 AstrBot 生成的临时链接下载视频和文件。
+OneBot 客户端与 AstrBot 分开部署时，在「发送配置」的「OneBot 媒体下载地址」中填写客户端能访问的 AstrBot 面板根地址，例如 `https://astrbot.example.com`。客户端会通过 AstrBot 生成的临时链接下载视频和文件。开启后，视频以普通消息发送，以兼容 SnowLuma 的合并转发限制。
 
 ## ⌨️ 使用说明
 

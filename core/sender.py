@@ -2,6 +2,7 @@
 
 import base64
 from contextlib import aclosing
+from itertools import groupby
 from pathlib import Path
 
 import botpy.message
@@ -276,6 +277,7 @@ class MessageSender:
         forward: bool | None = None,
         *,
         node_name: str,
+        send_video_separately: bool = False,
     ) -> list[list[BaseMessageComponent]]:
         """Apply the forward override or configured threshold on aiocqhttp.
 
@@ -284,20 +286,30 @@ class MessageSender:
             chains: Ordered message chains eligible to be sent together.
             forward: Explicit choice, or None to use the configured threshold.
             node_name: Display name of the source platform.
+            send_video_separately: Keep video chains out of forward nodes.
 
         Returns:
             The chains to send, with one node per chain when merged.
         """
         if not isinstance(event, AiocqhttpMessageEvent) or forward is False:
             return chains
-        if forward is None and len(chains) < self.cfg.send.forward_threshold:
-            return chains
 
-        nodes = Nodes([])
-        self_id = event.get_self_id()
-        for chain in chains:
-            nodes.nodes.append(Node(uin=self_id, name=node_name, content=chain))
-        return [[nodes]]
+        def is_standalone_video(chain: list[BaseMessageComponent]) -> bool:
+            return send_video_separately and any(isinstance(seg, Video) for seg in chain)
+
+        merged: list[list[BaseMessageComponent]] = []
+        for standalone, batch in groupby(chains, key=is_standalone_video):
+            run = list(batch)
+            if standalone or (
+                forward is None and len(run) < self.cfg.send.forward_threshold
+            ):
+                merged.extend(run)
+                continue
+
+            self_id = event.get_self_id()
+            nodes = [Node(uin=self_id, name=node_name, content=chain) for chain in run]
+            merged.append([Nodes(nodes)])
+        return merged
 
     @staticmethod
     def _build_text_fallback(result: ParseResult) -> list[BaseMessageComponent]:
@@ -388,7 +400,12 @@ class MessageSender:
         all_sent = True
         for forward, chains in delivery_chains:
             chains = self._merge_chains_if_needed(
-                event, chains, forward, node_name=result.platform.display_name
+                event,
+                chains,
+                forward,
+                node_name=result.platform.display_name,
+                # Some remote OneBot clients, including SnowLuma, reject video nodes.
+                send_video_separately=bool(media_base_url),
             )
             for chain in chains:
                 try:

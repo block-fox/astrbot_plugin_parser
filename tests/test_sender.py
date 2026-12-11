@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from astrbot.api.event import MessageChain
 from astrbot.core.message.components import Image, Nodes, Plain, Video
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
@@ -347,15 +348,20 @@ async def test_card_and_video_at_forward_threshold_use_nodes(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("forward", [False, True])
-async def test_remote_onebot_video_sends_download_url(
+@pytest.mark.parametrize("forward", [None, False, True])
+async def test_remote_onebot_video_uses_a_standalone_group_message(
     make_parser_config, monkeypatch, tmp_path, forward
 ):
     config = make_parser_config("bilibili")
     config.send.onebot_media_base_url = "https://astrbot.example/"
+    config.send.render_card = True
+    config.send.forward_threshold = 2
     sender = sender_module.MessageSender(config, ParserService(config))
     video_path = tmp_path / "video.mp4"
     video_path.write_bytes(b"video")
+    card_path = tmp_path / "card.png"
+    card_path.write_bytes(b"card")
+    monkeypatch.setattr(sender.renderer, "render_card", AsyncMock(return_value=card_path))
     monkeypatch.setattr(
         sender_module, "transcode_video_audio_to_lc", AsyncMock(return_value=video_path)
     )
@@ -371,20 +377,38 @@ async def test_remote_onebot_video_sends_download_url(
             )
         ],
     )
+    bot = Mock(send_group_msg=AsyncMock(), call_action=AsyncMock())
     event = Mock(spec=AiocqhttpMessageEvent)
     event.get_self_id.return_value = "12345"
-    event.chain_result.side_effect = lambda chain: chain
+    event.chain_result.side_effect = MessageChain
+
+    async def send(message):
+        await AiocqhttpMessageEvent.send_message(
+            bot, message, is_group=True, session_id="67890"
+        )
+
+    event.send.side_effect = send
     assert await sender.send_parse_result(event, result)
 
     register.assert_awaited_once_with(str(video_path), single_use=False)
-    [segment] = event.send.call_args.args[0]
-    if forward:
-        payload = await segment.to_dict()
-        [video] = payload["messages"][0]["data"]["content"]
+    card_call, video_call = bot.mock_calls
+    if forward is True:
+        assert card_call.args == ("send_group_forward_msg",)
+        [card] = card_call.kwargs["messages"][0]["data"]["content"]
     else:
-        video = await AiocqhttpMessageEvent._from_segment_to_dict(segment)
-    assert video["type"] == "video"
-    assert video["data"]["file"] == "https://astrbot.example/api/file/video-token"
+        assert card_call[0] == "send_group_msg"
+        [card] = card_call.kwargs["message"]
+    assert card["type"] == "image"
+    assert video_call[0] == "send_group_msg"
+    assert video_call.kwargs == {
+        "group_id": 67890,
+        "message": [
+            {
+                "type": "video",
+                "data": {"file": "https://astrbot.example/api/file/video-token"},
+            }
+        ],
+    }
 
 
 @pytest.mark.asyncio
