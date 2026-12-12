@@ -571,10 +571,11 @@ async def test_bilibili_episode_returns_introduction(make_parser, http, response
         )
     ]
     result = await parser.parse(*parser.search_url(url))
-    assert result.title == "Season"
-    assert "Episode" in result.text
+    assert result.title == "Season · Episode"
+    assert result.text == "Synopsis"
+    assert result.bangumi.episode.id == 812
     assert not result.video_contents
-    assert http.get.call_args.kwargs["params"] == {"ep_id": "812"}
+    assert http.get.call_args.kwargs["params"] == {"ep_id": 812}
 
 
 @pytest.mark.asyncio

@@ -13,7 +13,7 @@ from typing import cast
 from astrbot.api import logger
 
 from .config import PluginConfig
-from .exception import ParseException, SizeLimitException, UnsupportedLinkError
+from .exception import ContentUnavailableError, ParseException, SizeLimitException, UnsupportedLinkError
 from .models import (
     AudioContent,
     Content,
@@ -32,7 +32,8 @@ from .models import (
     VideoContent,
 )
 from .models.login import LoginCredential
-from .parsers import BaseParser, QQChannelParser
+from .models.bilibili import BangumiEpisode
+from .parsers import BaseParser, BilibiliParser, QQChannelParser
 from .parsers.base import LoginFlow
 from .renderer import Renderer
 from .utils.debounce import Debouncer
@@ -193,7 +194,7 @@ class ParserService:
                     info = path.stat()
                     if not S_ISREG(info.st_mode):
                         raise FileNotFoundError(path)
-                    if info.st_size > self._config.max_size:
+                    if info.st_size > (result.media_max_size or self._config.max_size):
                         raise SizeLimitException
             except Exception as error:
                 return MediaUpdate(source, error=error)
@@ -331,6 +332,18 @@ class ParserService:
     def enabled_platforms(self) -> list[Platform]:
         """Return the platforms loaded by the service."""
         return [parser.platform for parser in self._parsers.values()]
+
+    async def search_bangumi(self, keyword: str, *, count: int) -> list[SearchResult]:
+        parser = self._parsers.get("bilibili")
+        if isinstance(parser, BilibiliParser):
+            return await parser.api_client.search_bangumi(keyword, count=count)
+        return []
+
+    async def download_bangumi(self, episode: BangumiEpisode) -> ParseResult:
+        parser = self._parsers.get("bilibili")
+        if not isinstance(parser, BilibiliParser):
+            raise ContentUnavailableError("B 站解析器未启用")
+        return await parser.bangumi.download(episode)
 
     def searchable_platforms(self) -> list[Platform]:
         """Return enabled platforms that implement search."""

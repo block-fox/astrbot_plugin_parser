@@ -72,6 +72,17 @@ class SearchSelectionManager:
             await self._recall_candidates(event, previous["message_id"])
         return selection_id, selection_filter
 
+    async def cancel(self, event: AstrMessageEvent) -> None:
+        selection = self._selections.get(self._key(event))
+        if selection is not None:
+            selection_filter = selection["filter"]
+            waiter = USER_SESSIONS.get(
+                f"parser-search:{selection_filter.session_id}:{selection_filter.selection_id}"
+            )
+            if waiter is not None:
+                waiter.session_controller.stop()
+            await self.clear(event, selection["id"], recall=True)
+
     def is_current(self, event: AstrMessageEvent, selection_id: str) -> bool:
         """Return whether the selection remains active for this sender."""
         selection = self._selections.get(self._key(event))

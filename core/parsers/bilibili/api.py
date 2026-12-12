@@ -55,7 +55,69 @@ class BilibiliApiClient:
         Returns:
             Normalized Bilibili video search results.
         """
-        params = {"search_type": "video", "keyword": keyword, "page": page}
+        rows = await self._search_rows(keyword, "video", page)
+        results = []
+        for row in rows[:count]:
+            if not isinstance(row, dict):
+                continue
+            if video_id := str(row.get("bvid") or "").strip():
+                cover = str(row.get("pic") or "").strip()
+                if cover.startswith("//"):
+                    cover = "https:" + cover
+                results.append(
+                    SearchResult(
+                        platform="bilibili",
+                        item_id=video_id,
+                        title=self._plain_text(row.get("title")),
+                        url=str(
+                            row.get("arcurl") or f"{WEB_BASE_URL}/video/{video_id}"
+                        ),
+                        subtitle=" · ".join(
+                            value
+                            for value in (
+                                str(row.get("author") or ""),
+                                str(row.get("duration") or ""),
+                                self._format_count(row.get("play")),
+                            )
+                            if value
+                        ),
+                        thumbnail=cover,
+                        author=str(row.get("author") or "").strip(),
+                        duration=str(row.get("duration") or "0:00"),
+                        play_count=self._safe_int(row.get("play")),
+                    )
+                )
+        return results
+
+    async def search_bangumi(self, keyword: str, *, count: int) -> list[SearchResult]:
+        groups = await asyncio.gather(
+            self._search_rows(keyword, "media_bangumi", 1),
+            self._search_rows(keyword, "media_ft", 1),
+        )
+        results: dict[int, SearchResult] = {}
+        for row in (*groups[0], *groups[1]):
+            if not isinstance(row, dict) or (season_id := self._safe_int(row.get("season_id"))) <= 0:
+                continue
+            if season_id in results:
+                continue
+            cover = str(row.get("cover") or "").strip()
+            if cover.startswith("//"):
+                cover = "https:" + cover
+            score = row.get("media_score")
+            score = score.get("score") if isinstance(score, dict) else None
+            category = self._plain_text(row.get("season_type_name") or row.get("styles") or "番剧／影视")
+            results[season_id] = SearchResult(
+                platform="bilibili",
+                item_id=f"ss{season_id}",
+                title=self._plain_text(row.get("title")),
+                url=f"{WEB_BASE_URL}/bangumi/play/ss{season_id}",
+                thumbnail=cover,
+                author=f"{category}  ·  {score} 分" if score is not None else category,
+            )
+        return list(results.values())[:count]
+
+    async def _search_rows(self, keyword: str, search_type: str, page: int) -> list:
+        params = {"search_type": search_type, "keyword": keyword, "page": page}
         headers = dict(self.headers)
         headers["Referer"] = f"https://search.bilibili.com/all?keyword={quote(keyword)}"
 
@@ -93,45 +155,8 @@ class BilibiliApiClient:
                 continue
 
             response_data = data.get("data")
-            rows = (
-                response_data.get("result", [])
-                if isinstance(response_data, dict)
-                else []
-            )
-            if not isinstance(rows, list):
-                return []
-            results = []
-            for row in rows[:count]:
-                if not isinstance(row, dict):
-                    continue
-                if video_id := str(row.get("bvid") or "").strip():
-                    cover = str(row.get("pic") or "").strip()
-                    if cover.startswith("//"):
-                        cover = "https:" + cover
-                    results.append(
-                        SearchResult(
-                            platform="bilibili",
-                            item_id=video_id,
-                            title=self._plain_text(row.get("title")),
-                            url=str(
-                                row.get("arcurl") or f"{WEB_BASE_URL}/video/{video_id}"
-                            ),
-                            subtitle=" · ".join(
-                                value
-                                for value in (
-                                    str(row.get("author") or ""),
-                                    str(row.get("duration") or ""),
-                                    self._format_count(row.get("play")),
-                                )
-                                if value
-                            ),
-                            thumbnail=cover,
-                            author=str(row.get("author") or "").strip(),
-                            duration=str(row.get("duration") or "0:00"),
-                            play_count=self._safe_int(row.get("play")),
-                        )
-                    )
-            return results
+            rows = response_data.get("result") if isinstance(response_data, dict) else None
+            return rows if isinstance(rows, list) else []
 
         return []
 

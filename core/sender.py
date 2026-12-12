@@ -412,11 +412,11 @@ class MessageSender:
             preview_segments = await self._build_segments(
                 result,
                 preview.contents,
-                render_card=self.cfg.send.render_card,
+                render_card=self.cfg.send.render_card if preview.render_card is None else preview.render_card,
                 media_base_url=media_base_url,
             )
             chains = [[segment] for segment in preview_segments]
-            if copyable_text := self._copyable_card_text(result):
+            if preview.copy_card_text and (copyable_text := self._copyable_card_text(result)):
                 text = Plain(copyable_text)
                 if isinstance(event, AiocqhttpMessageEvent):
                     chains.append([
@@ -531,7 +531,7 @@ class MessageSender:
             media_base_url = (self.cfg.send.onebot_media_base_url or "").strip().rstrip(
                 "/"
             )
-        if groups[0].copy_card_text:
+        if groups[0].copy_card_text or result.merge_video_messages:
             return await self._send_preview_and_videos(
                 event, result, groups, media_base_url
             )

@@ -1,7 +1,8 @@
 import re
 from contextlib import aclosing
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
+from time import monotonic
 
 from astrbot.api import logger
 from astrbot.api.event import filter
@@ -20,7 +21,9 @@ from astrbot.core.star.filter.command import GreedyStr
 from astrbot.core.utils.session_waiter import SessionController, session_waiter
 
 from .core.config import PluginConfig
+from .core.exception import ParseException
 from .core.models import LoginStatus
+from .core.models.bilibili import BangumiSelection
 from .core.renderer import SearchCandidateRenderer
 from .core.sender import MessageSender
 from .core.service import ParserService
@@ -34,6 +37,14 @@ from .core.utils.share import (
 from .core.web_controller import WebController
 
 
+@dataclass(slots=True)
+class BangumiMenu:
+    selection: BangumiSelection
+    expires_at: float
+    select_episode: bool = False
+    busy: bool = False
+
+
 class ParserPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -41,6 +52,7 @@ class ParserPlugin(Star):
         self.service = ParserService(self.cfg)
         self.sender = MessageSender(self.cfg, self.service)
         self.search_renderer = SearchCandidateRenderer(self.cfg)
+        self.bangumi_menus: dict[tuple[str, str], BangumiMenu] = {}
         self.arbiter = EmojiLikeArbiter()
         self.web_controller = WebController(context, self.cfg, self.service)
 
@@ -99,6 +111,11 @@ class ParserPlugin(Star):
         # 此处仅用于显式注册命令
         pass
 
+    @filter.command("找番", alias={"番剧搜索"})
+    async def search_bangumi(self, event: AstrMessageEvent):
+        """找番 <关键词>，搜索 B 站番剧与影视。"""
+        pass
+
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def on_search_command(self, event: AstrMessageEvent):
         """监听 XX找片 命令，并对候选列表进行选择"""
@@ -110,8 +127,9 @@ class ParserPlugin(Star):
             f"{platform.display_name}找片".casefold(): platform
             for platform in platforms
         }
-        if initial_command != "找片" and initial_command not in platform_routes:
+        if initial_command not in {"找片", "找番", "番剧搜索"} and initial_command not in platform_routes:
             return
+        self.bangumi_menus.pop(self._bangumi_key(event), None)
         selection_id, selection_filter = await self.sender.search_selections.begin(
             event
         )
@@ -121,10 +139,11 @@ class ParserPlugin(Star):
             command, _, search_term = event.message_str.partition(" ")
             command = command.casefold()
             search_term = search_term.strip()
-            if not command.endswith("找片"):
-                return
-
-            if command == "找片":
+            is_bangumi_search = command in {"找番", "番剧搜索"}
+            if is_bangumi_search:
+                selected_platforms = [platform for platform in platforms if platform.name == "bilibili"]
+                is_generic_search = False
+            elif command == "找片":
                 selected_platforms = platforms
                 is_generic_search = True
             elif command in platform_routes:
@@ -138,21 +157,25 @@ class ParserPlugin(Star):
                 await self.sender.search_selections.clear(event, selection_id)
                 return
             if not selected_platforms:
-                yield event.plain_result("当前没有启用的视频搜索平台")
+                yield event.plain_result("B 站解析器未启用" if is_bangumi_search else "当前没有启用的视频搜索平台")
                 await self.sender.search_selections.clear(event, selection_id)
                 return
 
-            batch = await self.service.search_batch(
-                search_term,
-                platform_name="" if is_generic_search else selected_platforms[0].name,
-                count=self.cfg.search.result_limit,
-            )
+            if is_bangumi_search:
+                results = await self.service.search_bangumi(search_term, count=self.cfg.search.result_limit)
+                attempted = "B站"
+            else:
+                batch = await self.service.search_batch(
+                    search_term,
+                    platform_name="" if is_generic_search else selected_platforms[0].name,
+                    count=self.cfg.search.result_limit,
+                )
+                results = batch.results
+                attempted = ", ".join(batch.attempted_platforms) or "none"
 
             if not self.sender.search_selections.is_current(event, selection_id):
                 return
-            results = batch.results
             if not results:
-                attempted = ", ".join(batch.attempted_platforms) or "none"
                 yield event.plain_result(
                     f"搜索失败或没有找到相关内容，已尝试平台：{attempted}"
                 )
@@ -250,7 +273,7 @@ class ParserPlugin(Star):
                 for platform in self.service.searchable_platforms()
             }
             if separator and (
-                next_command.casefold() == "找片"
+                next_command.casefold() in {"找片", "找番", "番剧搜索"}
                 or next_command.casefold() in available_search_commands
             ):
                 replacement = selection_event
@@ -258,7 +281,7 @@ class ParserPlugin(Star):
                 return
 
             value = selection_event.message_str.strip()
-            if not value.isdigit():
+            if not re.fullmatch(r"[0-9]{1,6}", value):
                 return
             index = int(value) - 1
             if not 0 <= index < len(results):
@@ -271,7 +294,7 @@ class ParserPlugin(Star):
                 result = await self.service.parse_url(results[index].url)
                 if not self.sender.search_selections.is_current(event, selection_id):
                     return
-                sent = await self.sender.send_parse_result(selection_event, result)
+                sent = await self._send_chat_result(selection_event, result)
                 if sent:
                     await self.sender.search_selections.clear(
                         event, selection_id, recall=True
@@ -293,6 +316,85 @@ class ParserPlugin(Star):
         except TimeoutError:
             logger.info("Search result selection timed out for %s", command)
         return replacement
+
+    @staticmethod
+    def _bangumi_key(event: AstrMessageEvent) -> tuple[str, str]:
+        return event.unified_msg_origin, event.get_sender_id()
+
+    async def _send_chat_result(self, event: AstrMessageEvent, result) -> bool:
+        sent = await self.sender.send_parse_result(event, result)
+        if sent and (selection := getattr(result, "bangumi", None)):
+            await self.sender.search_selections.cancel(event)
+            now = monotonic()
+            for key, menu in list(self.bangumi_menus.items()):
+                if menu.expires_at <= now and not menu.busy:
+                    self.bangumi_menus.pop(key)
+            key = self._bangumi_key(event)
+            menu = BangumiMenu(selection, now + self.cfg.search.timeout)
+            self.bangumi_menus[key] = menu
+            try:
+                await event.send(event.plain_result("若要下载本集请回 1，查看其他剧集请回 2"))
+            except Exception:
+                if self.bangumi_menus.get(key) is menu:
+                    self.bangumi_menus.pop(key)
+                raise
+        return sent
+
+    async def _handle_bangumi_reply(self, event: AstrMessageEvent, text: str) -> bool:
+        if not re.fullmatch(r"[0-9]{1,6}", text.strip()):
+            return False
+        key = self._bangumi_key(event)
+        menu = self.bangumi_menus.get(key)
+        if menu is None:
+            return False
+        if not menu.busy and menu.expires_at <= monotonic():
+            self.bangumi_menus.pop(key)
+            return False
+        number = int(text)
+        selection = menu.selection
+        if not 1 <= number <= (len(selection.episodes) if menu.select_episode else 2):
+            return False
+        event.stop_event()
+        if menu.busy:
+            return True
+        menu.busy = True
+        try:
+            if menu.select_episode:
+                result = await self.service.parse_url(selection.episodes[number - 1].url)
+                if self.bangumi_menus.get(key) is menu:
+                    await self._send_chat_result(event, result)
+            elif number == 2:
+                try:
+                    image = await self.search_renderer.render_bangumi_episodes(
+                        selection, thumbnail_loader=self.service.search_thumbnail,
+                    )
+                    response = event.chain_result([Image.fromBytes(image)])
+                except Exception:
+                    logger.exception("Failed to render Bilibili episode selection")
+                    lines = [
+                        f"{index}. {episode.label} {episode.title}".rstrip()
+                        for index, episode in enumerate(selection.episodes, 1)
+                    ]
+                    response = event.plain_result("\n".join([selection.title, *lines]))
+                if self.bangumi_menus.get(key) is menu:
+                    await event.send(response)
+                    menu.select_episode = True
+            else:
+                result = await self.service.download_bangumi(selection.episode)
+                if self.bangumi_menus.get(key) is menu:
+                    if not await self.sender.send_parse_result(event, result):
+                        await event.send(event.plain_result("本集视频发送失败，请稍后回复 1 重试"))
+        except ParseException as exc:
+            if self.bangumi_menus.get(key) is menu:
+                await event.send(event.plain_result(exc.message))
+        except Exception as exc:
+            logger.warning("Failed to handle Bilibili episode %s: %s", selection.episode.id, type(exc).__name__)
+            if self.bangumi_menus.get(key) is menu:
+                await event.send(event.plain_result("剧集处理失败，请稍后重试"))
+        finally:
+            menu.busy = False
+            menu.expires_at = monotonic() + self.cfg.search.timeout
+        return True
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("扫码登录")
@@ -347,6 +449,8 @@ class ParserPlugin(Star):
             return
 
         text = event.message_str
+        if await self._handle_bangumi_reply(event, text):
+            return
         self_id = event.get_self_id()
         mentioned_ids: set[str] = set()
         for seg in chain:
@@ -433,7 +537,7 @@ class ParserPlugin(Star):
             session_id,
             before_parse=before_parse,
             channel_card=channel_card,
-            send_result=partial(self.sender.send_parse_result, event),
+            send_result=partial(self._send_chat_result, event),
         )
 
     @filter.llm_tool(name="search_media")

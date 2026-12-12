@@ -227,17 +227,27 @@ class NetworkConfig(ConfigNode):
     proxy: str
 
 
+class BangumiDownloadConfig(ConfigNode):
+    max_size_mb: int
+    max_minutes: int
+    high_only_size_mb: int
+    high_only_minutes: int
+    timeout_seconds: int
+
+
 class PluginConfig(ConfigNode):
     rules: ParseRules
     search: SearchConfig
     send: SendConfig
     network: NetworkConfig
+    bangumi_download: BangumiDownloadConfig
 
     parsers_template: list[dict[str, Any]]
 
     _plugin_name = "astrbot_plugin_parser"
 
     def __init__(self, config: AstrBotConfig, context: Context):
+        config.setdefault("bangumi_download", {})
         super().__init__(config)
         self.context = context
         self.admins_id = self.context.get_config().get("admins_id", [])

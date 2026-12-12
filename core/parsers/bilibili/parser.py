@@ -19,7 +19,6 @@ from ...config import PluginConfig
 from ...constants import COMMON_HEADER
 from ...downloaders import AiohttpDownloader
 from ...exception import (
-    ContentUnavailableError,
     DownloadException,
     DownloadLimitException,
     DurationLimitException,
@@ -38,6 +37,7 @@ from ...models import (
 )
 from ..base import BaseParser, ParseException, handle
 from .api import BilibiliApiClient
+from .bangumi import Bangumi
 from .common import VIDEO_BASE_URL, WEB_BASE_URL
 from .dynamic import DynamicData, DynamicInfo
 from .login import BilibiliLogin
@@ -163,6 +163,7 @@ class BilibiliParser(BaseParser):
             config, headers=self.headers, proxy=self.proxy
         )
         self._resources.push_async_callback(self.downloader.close)
+        self.bangumi = Bangumi(self)
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
@@ -241,63 +242,9 @@ class BilibiliParser(BaseParser):
         r"(?<![\w.@/-])(?:https?://)?(?:www\.)?bilibili\.com/bangumi/play/(?P<kind>ep|ss)(?P<id>\d{1,20})(?![\w])",
     )
     async def _parse_bangumi(self, searched: Match[str]) -> ParseResult:
-        """Read a Bilibili season or episode's public introduction.
-
-        Args:
-            searched: Matched season or episode URL.
-
-        Returns:
-            The introduction, rating, and cover.
-
-        Raises:
-            ContentUnavailableError: The season has no public information.
-        """
+        """Render the selected episode using public season data."""
         kind, content_id = searched.group("kind", "id")
-        url = f"{WEB_BASE_URL}/bangumi/play/{kind}{content_id}"
-        parameter = "ep_id" if kind == "ep" else "season_id"
-        async with self.session.get(
-            "https://api.bilibili.com/pgc/view/web/season",
-            params={parameter: content_id},
-            headers={**self.headers, "Referer": url},
-            allow_redirects=False,
-        ) as response:
-            response.raise_for_status()
-            payload = await response.json(content_type=None)
-        data = (
-            payload.get("result")
-            if isinstance(payload, dict) and payload.get("code") == 0
-            else None
-        )
-        if not isinstance(data, dict) or not data:
-            raise ContentUnavailableError("B 站未返回番剧或影视信息")
-        text = [str(data.get("evaluate") or "")]
-        rating = data.get("rating")
-        if isinstance(rating, dict) and rating.get("score") is not None:
-            text.append(f"评分 {rating['score']}")
-        latest = data.get("new_ep")
-        if isinstance(latest, dict) and latest.get("desc"):
-            text.append(str(latest["desc"]))
-        if kind == "ep" and isinstance(data.get("episodes"), list):
-            for episode in data["episodes"]:
-                if isinstance(episode, dict) and str(episode.get("id")) == content_id:
-                    if name := episode.get("long_title") or episode.get("title"):
-                        text.append(f"当前分集 {name}")
-                    break
-        cover = data.get("cover")
-        if isinstance(cover, str) and cover.startswith("//"):
-            cover = f"https:{cover}"
-        return self.result(
-            url=url,
-            title=str(data.get("season_title") or data.get("title") or "B站影视"),
-            text="\n".join(filter(None, text)),
-            contents=[
-                ImageContent(self.downloader.download(cover, default_suffix=".jpg"))
-            ]
-            if isinstance(cover, str)
-            and urlparse(cover).hostname
-            in {"i0.hdslb.com", "i1.hdslb.com", "i2.hdslb.com"}
-            else [],
-        )
+        return await self.bangumi.preview(kind, int(content_id))
 
     @handle("/favlist", r"favlist\?fid=(?P<fav_id>\d+)")
     async def _parse_favlist(self, searched: Match[str]):
@@ -512,8 +459,7 @@ class BilibiliParser(BaseParser):
             output = self.cfg.temp_dir / f"{bvid}-{page.index + 1}-{quality_id}-{codec_id}.mp4"
             source = self._variant_source(streams, output, audio_sources.get(streams.audio))
             if streams.quality:
-                quality = _QUALITY_LABELS.get(streams.quality, streams.quality.name)
-                label = f"{label}（{quality}）"
+                label = self._quality_label(streams, label)
             else:
                 label = "视频"
             content = VideoContent(
@@ -522,14 +468,23 @@ class BilibiliParser(BaseParser):
             variants.append((label, content))
         return variants
 
+    @staticmethod
+    def _quality_label(streams: VideoStreams, label: str) -> str:
+        if streams.quality is None:
+            return label
+        quality = _QUALITY_LABELS.get(streams.quality, streams.quality.name)
+        return f"{label}（{quality}）"
+
     def _variant_source(
-        self, streams: VideoStreams, output: Path, audio: MediaSource | None
+        self, streams: VideoStreams, output: Path, audio: MediaSource | None,
+        *, downloader: AiohttpDownloader | None = None,
     ) -> MediaSource:
+        transfer = downloader or self.downloader
         async def download() -> Path:
             if output.is_file():
                 return output
             if audio is not None:
-                return await self.downloader.download_av_and_merge(
+                return await transfer.download_av_and_merge(
                     streams.video[0],
                     streams.audio[0],
                     output_path=output,
@@ -537,7 +492,7 @@ class BilibiliParser(BaseParser):
                     parallel=True,
                     audio_source=audio,
                 )
-            return await self.downloader.download(
+            return await transfer.download(
                 streams.video[0],
                 file_name=output.name,
                 backup_urls=streams.video[1:],
@@ -834,7 +789,8 @@ class BilibiliParser(BaseParser):
         return streams.video, streams.audio
 
     def _select_streams(
-        self, download_url_data: dict, quality: VideoQuality
+        self, download_url_data: dict, quality: VideoQuality,
+        *, codecs: list[VideoCodecs] | None = None,
     ) -> VideoStreams:
         from bilibili_api.video import (
             AudioStreamDownloadURL,
@@ -846,13 +802,13 @@ class BilibiliParser(BaseParser):
         dash = source.get("dash") or {}
         # Normalize hvc1 streams so bilibili-api can recognize them as HEV.
         for video_data in dash.get("video") or []:
-            codecs = video_data.get("codecs", "")
-            if isinstance(codecs, str) and codecs.startswith("hvc1"):
-                video_data["codecs"] = f"hev,{codecs}"
+            codec_name = video_data.get("codecs", "")
+            if isinstance(codec_name, str) and codec_name.startswith("hvc1"):
+                video_data["codecs"] = f"hev,{codec_name}"
         detecter = VideoDownloadURLDataDetecter(download_url_data)
         streams = detecter.detect_best_streams(
             video_max_quality=quality,
-            codecs=self.video_codecs,
+            codecs=self.video_codecs if codecs is None else codecs,
             no_dolby_video=True,
             no_hdr=True,
         )

@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, TypedDict
 
-from .bilibili import BilibiliDetails
+from .bilibili import BangumiSelection, BilibiliDetails
 from .content import (
     AudioContent,
     Content,
@@ -101,6 +101,8 @@ class ParseResult:
     """渲染图片"""
     bilibili: BilibiliDetails | None = None
     merge_video_messages: bool = False
+    bangumi: BangumiSelection | None = None
+    media_max_size: int | None = None
 
     def iter_media_sources(self) -> Iterator[MediaSource]:
         """Yield sources from the post, its attachments, and any repost."""
@@ -213,3 +215,5 @@ class ParseResultKwargs(TypedDict, total=False):
     repost: ParseResult | None
     bilibili: BilibiliDetails | None
     merge_video_messages: bool
+    bangumi: BangumiSelection | None
+    media_max_size: int | None

@@ -37,10 +37,12 @@ class AiohttpDownloader(BaseDownloader):
         headers: dict[str, str] | None = None,
         proxy: str | None = None,
         timeout: ClientTimeout | None = None,
+        max_size: int | None = None,
     ) -> None:
         self.cfg = config
         self.default_headers = (COMMON_HEADER if headers is None else headers).copy()
         self.proxy = proxy or None
+        self.max_size = config.max_size if max_size is None else max_size
         self._timeout = (
             timeout
             if timeout is not None
@@ -122,7 +124,7 @@ class AiohttpDownloader(BaseDownloader):
                 if response.status != 206 or match is None:
                     raise ClientError("CDN did not honor the byte-range probe")
                 size = int(match[1])
-                if size > self.cfg.max_size:
+                if size > self.max_size:
                     raise SizeLimitException
                 if size < 8 * 1024 * 1024:
                     raise ClientError("Media is small enough for a single download")
@@ -205,7 +207,7 @@ class AiohttpDownloader(BaseDownloader):
                 == "identity"
                 else None
             )
-            max_bytes = self.cfg.max_size
+            max_bytes = self.max_size
             if content_length == 0:
                 raise ZeroSizeException
             if content_length and content_length > max_bytes:

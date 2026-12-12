@@ -152,7 +152,7 @@ class BilibiliCard:
                 self.label(x, self.y, value, 14, MUTED)
                 x += self.width(value, 14) + 18
         self.y += 32
-        cover = result.video_contents[0].cover if result.video_contents else None
+        cover = details.cover or (result.video_contents[0].cover if result.video_contents else None)
         if image := _image(self.paths.get(cover.origin) if cover else None):
             self.paste(image, LEFT, self.y, 1000, 563, fill=True)
             self.y += 581
@@ -260,7 +260,7 @@ async def render_bilibili_card(result, details, config, load_media) -> Image.Ima
     sources = dict.fromkeys(image.source.origin for comment in details.comments for image in comment.images())
     if result.author and result.author.avatar:
         sources[result.author.avatar.origin] = None
-    if result.video_contents and (cover := result.video_contents[0].cover):
+    if cover := details.cover or (result.video_contents[0].cover if result.video_contents else None):
         sources[cover.origin] = None
 
     async def load(source):

@@ -1,4 +1,37 @@
 {
+    "bangumi_download": {
+        "description": "B 站番剧与影视下载",
+        "type": "object",
+        "items": {
+            "max_size_mb": {
+                "description": "单个番剧视频最大体积（MiB）",
+                "type": "int",
+                "default": 1024
+            },
+            "max_minutes": {
+                "description": "剧集最大时长（分钟）",
+                "type": "int",
+                "default": 240
+            },
+            "high_only_size_mb": {
+                "description": "高清文件达到此体积时仅发高清（MiB）",
+                "hint": "填 0 可关闭此阈值",
+                "type": "int",
+                "default": 300
+            },
+            "high_only_minutes": {
+                "description": "剧集达到此时长时仅发高清（分钟）",
+                "hint": "填 0 可关闭此阈值",
+                "type": "int",
+                "default": 30
+            },
+            "timeout_seconds": {
+                "description": "番剧媒体网络下载超时（秒）",
+                "type": "int",
+                "default": 900
+            }
+        }
+    },
     "rules": {
         "collapsed": true,
         "description": "解析规则",

@@ -6,6 +6,36 @@ from datetime import datetime, tzinfo
 from .media import MediaSource
 
 
+@dataclass(frozen=True, slots=True)
+class BangumiEpisode:
+    id: int
+    number: str
+    title: str
+    cover: str
+    badge: str
+    aid: int
+    cid: int
+    bvid: str
+    duration: int
+    published: int | None
+    requires_vip: bool
+
+    @property
+    def url(self) -> str:
+        return f"https://www.bilibili.com/bangumi/play/ep{self.id}"
+
+    @property
+    def label(self) -> str:
+        return f"第{self.number}话" if self.number.isdecimal() else self.number
+
+
+@dataclass(frozen=True, slots=True)
+class BangumiSelection:
+    title: str
+    episode: BangumiEpisode
+    episodes: tuple[BangumiEpisode, ...]
+
+
 @dataclass(slots=True)
 class BilibiliImage:
     url: str
@@ -100,10 +130,12 @@ class BilibiliDetails:
     notice: str = ""
     tags: tuple[str, ...] = ()
     comments: list[BilibiliComment] = field(default_factory=list)
+    cover: MediaSource | None = None
+    stat_scope: str = ""
 
     def metadata(self, timestamp: int | None, zone: tzinfo) -> list[str]:
         return [value for value in (
-            self.weekly, f"{self.views:,} 播放", f"{self.danmaku:,} 弹幕",
+            self.weekly, self.stat_scope, f"{self.views:,} 播放", f"{self.danmaku:,} 弹幕",
             f"{self.online} 人在看" if self.online else "",
             format_bilibili_time(timestamp, zone), self.bvid,
             f"av{self.aid}" if self.aid else "", self.notice,

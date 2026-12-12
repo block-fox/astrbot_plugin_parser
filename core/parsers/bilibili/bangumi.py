@@ -1,0 +1,351 @@
+"""Bilibili season previews and on-demand episode downloads."""
+
+from asyncio import Lock, Semaphore, gather, timeout
+from contextlib import suppress
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
+
+from aiohttp import ClientTimeout
+from bilibili_api.video import VideoQuality
+
+from ...downloaders import AiohttpDownloader
+from ...exception import ContentUnavailableError, DownloadException, DownloadLimitException, SizeLimitException
+from ...models import Author, ImageContent, MediaSource, ParseResult, SendGroup, VideoContent
+from ...models.bilibili import BangumiEpisode, BangumiSelection, BilibiliDetails
+from ...utils.transcode import transcode_video_audio_to_lc
+from .common import WEB_BASE_URL
+from .presentation import _number, _optional, _record, parse_comment
+
+if TYPE_CHECKING:
+    from .parser import BilibiliParser, VideoStreams
+
+
+API = "https://api.bilibili.com"
+MIB = 1024 * 1024
+
+
+def cover_url(value: object) -> str:
+    url = str(value or "")
+    parts = urlsplit("https:" + url if url.startswith("//") else url)
+    if parts.scheme in {"http", "https"} and (parts.hostname or "").endswith(".hdslb.com"):
+        return parts._replace(scheme="https").geturl()
+    return ""
+
+
+def _episode(row: dict, fallback_cover: str) -> BangumiEpisode:
+    badge = str(row.get("badge") or "")
+    return BangumiEpisode(
+        id=_number(row.get("id")),
+        number=str(row.get("title") or ""),
+        title=str(row.get("long_title") or ""),
+        cover=cover_url(row.get("cover")) or fallback_cover,
+        badge=badge,
+        aid=_number(row.get("aid")),
+        cid=_number(row.get("cid")),
+        bvid=str(row.get("bvid") or ""),
+        duration=(_number(row.get("duration")) + 999) // 1000,
+        published=_number(row.get("pub_time")) or None,
+        requires_vip="会员" in badge or (not badge and _number(row.get("status")) == 13),
+    )
+
+
+class Bangumi:
+    def __init__(self, parser: "BilibiliParser") -> None:
+        self.parser = parser
+        settings = getattr(parser.cfg, "bangumi_download", None)
+        self.max_size = max(1, getattr(settings, "max_size_mb", None) or 1024) * MIB
+        self.max_duration = max(1, getattr(settings, "max_minutes", None) or 240) * 60
+        size = getattr(settings, "high_only_size_mb", None)
+        minutes = getattr(settings, "high_only_minutes", None)
+        self.high_only_size = max(0, 300 if size is None else size) * MIB
+        self.high_only_duration = max(0, 30 if minutes is None else minutes) * 60
+        self.downloader = AiohttpDownloader(
+            parser.cfg,
+            headers=parser.headers,
+            proxy=parser.proxy,
+            timeout=ClientTimeout(total=max(1, getattr(settings, "timeout_seconds", None) or 900)),
+            max_size=self.max_size,
+        )
+        parser._resources.push_async_callback(self.downloader.close)
+        self._download_slots = Semaphore(2)
+        self._output_locks: WeakValueDictionary[str, Lock] = WeakValueDictionary()
+
+    async def _get(self, path: str, referer: str, *, params=None, cookies=None) -> dict:
+        async with self.parser.session.get(
+            API + path,
+            params=params,
+            headers={**self.parser.headers, "Referer": referer},
+            cookies=cookies,
+            allow_redirects=False,
+        ) as response:
+            response.raise_for_status()
+            return _record(await response.json(content_type=None))
+
+    async def preview(self, kind: str, content_id: int) -> ParseResult:
+        url = f"{WEB_BASE_URL}/bangumi/play/{kind}{content_id}"
+        parameter = "ep_id" if kind == "ep" else "season_id"
+        response = await self._get("/pgc/view/web/season", url, params={parameter: content_id})
+        data = _record(response.get("result")) if response.get("code") == 0 else {}
+        if not data:
+            raise ContentUnavailableError("B 站未返回番剧或影视信息")
+
+        season_cover = cover_url(data.get("cover"))
+        episodes = tuple(
+            _episode(row, season_cover) for row in data.get("episodes") or []
+            if isinstance(row, dict) and _number(row.get("id")) > 0
+        )
+        if kind == "ep":
+            episode = next((item for item in episodes if item.id == content_id), None)
+            if episode is None:
+                for section in data.get("section") or []:
+                    episode = next((
+                        _episode(row, season_cover) for row in _record(section).get("episodes") or []
+                        if isinstance(row, dict) and _number(row.get("id")) == content_id
+                    ), None)
+                    if episode is not None:
+                        break
+        else:
+            episode = episodes[0] if episodes else None
+        if episode is not None and not episodes:
+            episodes = (episode,)
+
+        title = str(data.get("season_title") or data.get("title") or "B 站影视")
+        intro = str(data.get("evaluate") or "")
+        score = _record(data.get("rating")).get("score")
+        latest = str(_record(data.get("new_ep")).get("desc") or "")
+        description = "\n".join(filter(None, (intro, f"评分 {score}" if score is not None else "", latest)))
+        cover = self._cover(episode.cover if episode else season_cover)
+        details = await self._presentation(data, episode, cover)
+        uploader = _record(data.get("up_info"))
+        author = (
+            Author(str(uploader["uname"]), avatar=self._cover(cover_url(uploader.get("avatar"))))
+            if uploader.get("uname") else None
+        )
+        selection = BangumiSelection(title, episode, episodes) if episode is not None else None
+        episode_title = " · ".join(filter(None, (title, episode.label, episode.title))) if episode else title
+        return self.parser.result(
+            url=episode.url if episode else url,
+            title=episode_title,
+            text=description,
+            timestamp=episode.published if episode else None,
+            author=author,
+            contents=[ImageContent(cover)] if cover is not None else [],
+            send_groups=[SendGroup(forward=True, render_card=True, copy_card_text=True)],
+            bilibili=details,
+            bangumi=selection,
+        )
+
+    def _cover(self, url: str) -> MediaSource | None:
+        return self.parser.downloader.download(url, default_suffix=".jpg") if url else None
+
+    async def _presentation(
+        self, data: dict, episode: BangumiEpisode | None, cover: MediaSource | None
+    ) -> BilibiliDetails:
+        stat = _record(data.get("stat"))
+        details = BilibiliDetails(
+            episode.bvid if episode else "", episode.aid if episode else 0,
+            _number(stat.get("views")), _number(stat.get("danmakus")),
+            _number(stat.get("likes")), _number(stat.get("coins")),
+            _number(stat.get("favorites") or stat.get("favorite")),
+            _number(stat.get("share")), _number(stat.get("reply")),
+            tags=tuple(str(style) for style in data.get("styles") or []),
+            notice=episode.badge if episode else "",
+            cover=cover,
+            stat_scope="全季播放与互动",
+        )
+        if episode is None or not episode.aid:
+            return details
+
+        view, online, comments = await gather(
+            _optional(self._get("/x/web-interface/view", episode.url, params={"aid": episode.aid})),
+            _optional(self._get(
+                "/x/player/online/total", episode.url, params={"aid": episode.aid, "cid": episode.cid},
+            )),
+            self._comments(episode),
+        )
+        episode_stats = _record(_record(view.get("data")).get("stat"))
+        if episode_stats:
+            details.stat_scope = ""
+        for field, key in (
+            ("views", "view"), ("danmaku", "danmaku"), ("likes", "like"),
+            ("coins", "coin"), ("favorites", "favorite"), ("shares", "share"),
+            ("comment_count", "reply"),
+        ):
+            if key in episode_stats:
+                setattr(details, field, _number(episode_stats[key]))
+        audience = _record(online.get("data"))
+        if _record(audience.get("show_switch")).get("total") and audience.get("total") is not None:
+            details.online = str(audience["total"])
+        page = _record(comments.get("page"))
+        cursor = _record(comments.get("cursor"))
+        comment_count = page.get("acount", cursor.get("all_count"))
+        if comment_count is not None:
+            details.comment_count = _number(comment_count)
+        details.comments = [
+            parse_comment(row, self.parser.downloader)
+            for row in (comments.get("replies") or [])[:3] if isinstance(row, dict)
+        ]
+        return details
+
+    async def _comments(self, episode: BangumiEpisode) -> dict:
+        base = {"oid": episode.aid, "type": 1}
+        response = await _optional(self._get(
+            "/x/v2/reply", episode.url, params={**base, "sort": 2, "pn": 1, "ps": 3},
+        ))
+        if response.get("code") != 0:
+            response = await _optional(self._get(
+                "/x/v2/reply/main", episode.url, params={**base, "mode": 3},
+            ))
+        return _record(response.get("data"))
+
+    async def download(self, episode: BangumiEpisode) -> ParseResult:
+        """Prepare full episode variants using the configured account's playback access."""
+        if episode.duration and episode.duration > self.max_duration:
+            raise DownloadLimitException("本集超过番剧下载时长限制")
+        credential = await self.parser.login.credential
+        cookies = (
+            {key: value for key, value in credential.get_cookies().items()
+             if key in {"SESSDATA", "buvid3", "buvid4"} and value}
+            if credential is not None and credential.has_sessdata() else None
+        )
+        if episode.requires_vip:
+            if not cookies:
+                raise DownloadException("本集需要大会员，当前未配置有效的 B 站 Cookie，无法下载")
+            async with timeout(10):
+                nav = await self._get("/x/web-interface/nav", episode.url, cookies=cookies)
+            account = _record(nav.get("data"))
+            if nav.get("code") != 0 or not account.get("isLogin"):
+                raise DownloadException("B 站 Cookie 未登录或已失效，无法下载会员剧集")
+            vip = _record(account.get("vip"))
+            if _number(account.get("vipStatus", vip.get("status"))) != 1:
+                raise DownloadException("Cookie 所属账号没有大会员，无法下载本集")
+
+        async with self._download_slots:
+            data = await self._playback(episode, cookies)
+            sources: dict[tuple[str, ...], MediaSource] = {}
+            high, high_content, size = await self._high_variant(episode, data, sources)
+            high_only = (
+                self.high_only_size > 0 and size >= self.high_only_size
+                or self.high_only_duration > 0 and episode.duration >= self.high_only_duration
+            )
+            variants = [SendGroup(
+                contents=[high_content], label=self.parser._quality_label(high, "高清版视频"),
+            )]
+            if not high_only and (low := self._lower_stream(data, high)):
+                variants.append(SendGroup(
+                    contents=[self._variant(episode, low, sources)],
+                    label=self.parser._quality_label(low, "低清版视频"),
+                ))
+
+        return self.parser.result(
+            url=episode.url,
+            send_groups=[SendGroup(render_card=False), *variants],
+            merge_video_messages=True,
+            media_max_size=self.max_size,
+        )
+
+    async def _high_variant(
+        self, episode: BangumiEpisode, data: dict,
+        audio_sources: dict[tuple[str, ...], MediaSource],
+    ) -> tuple["VideoStreams", VideoContent, int]:
+        preferred = self.parser._select_streams(data, self.parser.video_quality)
+
+        def candidates():
+            yield preferred
+            if preferred.quality is None:
+                return
+            available = {
+                _number(row.get("id")) for row in _record(data.get("dash")).get("video") or []
+                if isinstance(row, dict)
+            }
+            qualities = sorted(
+                (quality for quality in VideoQuality
+                 if quality.value in available and quality.value <= preferred.quality.value),
+                key=lambda quality: quality.value,
+                reverse=True,
+            )
+            for quality in qualities:
+                for codec in self.parser.video_codecs:
+                    with suppress(DownloadException):
+                        stream = self.parser._select_streams(data, quality, codecs=[codec])
+                        if stream.quality == quality:
+                            yield stream
+
+        tried: set[tuple[str, ...]] = set()
+        for stream in candidates():
+            if stream.video in tried:
+                continue
+            tried.add(stream.video)
+            video = self._variant(episode, stream, audio_sources)
+            try:
+                path = await video.get_path()
+            except SizeLimitException:
+                continue
+            return stream, video, path.stat().st_size
+        raise DownloadLimitException("可用画质均超过番剧下载体积限制")
+
+    async def _playback(self, episode: BangumiEpisode, cookies) -> dict:
+        async with timeout(15):
+            response = await self._get(
+                "/pgc/player/web/playurl", episode.url, cookies=cookies,
+                params={"ep_id": episode.id, "cid": episode.cid, "qn": 127, "fnval": 4048, "fourk": 1},
+            )
+        data = _record(response.get("result") or response.get("data"))
+        streams = _record(data.get("video_info")) or data
+        if response.get("code") != 0 or not streams:
+            raise DownloadException("当前账号无法获取本集的完整播放地址")
+        if any(_number(item.get(key)) for item in (data, streams) for key in ("is_preview", "drm_type")):
+            raise DownloadException("B 站仅返回试看或受保护的播放流，无法下载完整剧集")
+        if not streams.get("dash") and len(streams.get("durl") or []) != 1:
+            raise DownloadException("B 站未返回可直接下载的完整剧集")
+        return streams
+
+    def _lower_stream(self, data: dict, high: "VideoStreams") -> "VideoStreams | None":
+        limit = self.parser.video_low_quality
+        if limit is None or high.quality is None:
+            return None
+        quality = max(
+            (q for q in VideoQuality if q.value < high.quality.value and q.value <= limit.value),
+            default=None, key=lambda q: q.value,
+        )
+        if quality is not None:
+            with suppress(DownloadException):
+                low = self.parser._select_streams(data, quality)
+                if low.quality is not None and low.video != high.video:
+                    return low
+        return None
+
+    def _variant(
+        self, episode: BangumiEpisode, streams: "VideoStreams",
+        audio_sources: dict[tuple[str, ...], MediaSource],
+    ) -> VideoContent:
+        if streams.audio and streams.audio not in audio_sources:
+            audio_sources[streams.audio] = self.downloader.download(
+                streams.audio[0], default_suffix=".m4a", backup_urls=streams.audio[1:],
+            )
+        quality = streams.quality.value if streams.quality is not None else "mp4"
+        codec = streams.codec.name.lower() if streams.codec else "native"
+        filename = f"bili-ep{episode.id}-{quality}-{codec}.mp4"
+        output = self.parser.cfg.temp_dir / filename
+        source = self.parser._variant_source(
+            streams, output, audio_sources.get(streams.audio), downloader=self.downloader,
+        )
+        lock = self._output_locks.get(filename)
+        if lock is None:
+            lock = self._output_locks[filename] = Lock()
+
+        async def load():
+            async with lock:
+                converted = output.with_name(f"{output.stem}_lc.mp4")
+                path = converted if converted.is_file() else await source.get_path()
+                if path.stat().st_size > self.max_size:
+                    path.unlink(missing_ok=True)
+                    raise SizeLimitException
+                ready = path if path == converted else await transcode_video_audio_to_lc(path)
+                if ready.stat().st_size > self.max_size:
+                    ready.unlink(missing_ok=True)
+                    raise SizeLimitException
+                return ready
+
+        return VideoContent(MediaSource(load), duration=episode.duration, title=episode.title)
