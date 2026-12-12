@@ -37,6 +37,28 @@ class BangumiSelection:
 
 
 @dataclass(slots=True)
+class BangumiOverview:
+    title: str
+    poster: MediaSource | None
+    audience: str
+    release: str
+    cast: str
+    synopsis: str
+    score: str
+    rating_count: str
+
+    def text_lines(self) -> list[str]:
+        return list(filter(None, (
+            self.title, self.audience, self.release,
+            f"声优  {self.cast}" if self.cast else "",
+            f"简介  {self.synopsis}" if self.synopsis else "",
+            " · ".join(filter(None, (
+                f"评分 {self.score} 分" if self.score else "", self.rating_count,
+            ))),
+        )))
+
+
+@dataclass(slots=True)
 class BilibiliImage:
     url: str
     source: MediaSource
@@ -132,6 +154,7 @@ class BilibiliDetails:
     comments: list[BilibiliComment] = field(default_factory=list)
     cover: MediaSource | None = None
     stat_scope: str = ""
+    bangumi_overview: BangumiOverview | None = None
 
     def metadata(self, timestamp: int | None, zone: tzinfo) -> list[str]:
         return [value for value in (

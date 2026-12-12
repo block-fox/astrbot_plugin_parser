@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from ..models.bilibili import BilibiliComment, BilibiliImage, format_bilibili_time
+from ..models.bilibili import BangumiOverview, BilibiliComment, BilibiliImage, format_bilibili_time
 
 
 WIDTH = 1060
@@ -128,7 +128,8 @@ class BilibiliCard:
 
     def top(self, result, details, zone):
         title_bottom = self.paragraph(result.title, LEFT, self.y + 6, 31, max_width=720)
-        if result.author:
+        overview = details.bangumi_overview
+        if result.author and overview is None:
             avatar = result.author.avatar
             if image := _image(self.paths.get(avatar.origin) if avatar else None):
                 self.paste(image, 788, self.y, 38, 38, circle=True)
@@ -166,6 +167,9 @@ class BilibiliCard:
         self.y += 43
         self.divider()
         self.y += 23
+        if overview is not None:
+            self.bangumi_intro(overview, result.author)
+            return
         if result.text:
             self.y = self.paragraph(result.text.removeprefix("简介 "), LEFT, self.y, 17) + 10
         x = LEFT
@@ -185,6 +189,54 @@ class BilibiliCard:
             self.label(LEFT + 13, self.y, "AI 总结", 14, MUTED, bold=True)
             self.y = self.paragraph(result.extra_info, LEFT + 13, self.y + 25, 15, color=MUTED) + 16
             self.draw.line((LEFT, summary_y, LEFT, self.y - 10), fill="#b8bec6", width=2)
+
+    def bangumi_intro(self, overview: BangumiOverview, author) -> None:
+        top = self.y
+        poster = _image(self.paths.get(overview.poster.origin)) if overview.poster else None
+        poster_width, poster_height = 146, 196
+        x = LEFT
+        if poster is not None:
+            poster = ImageOps.fit(poster, (poster_width, poster_height))
+            mask = Image.new("L", poster.size)
+            ImageDraw.Draw(mask).rounded_rectangle(
+                (0, 0, poster_width - 1, poster_height - 1), radius=6, fill=255,
+            )
+            self.reserve(top + poster_height)
+            self.image.paste(poster, (LEFT, top), mask)
+            x += poster_width + 17
+
+        self.y = self.paragraph(overview.title, x, top + 2, 22) + 3
+        if overview.audience:
+            self.y = self.paragraph(overview.audience, x, self.y, 14, color=MUTED)
+        if overview.release:
+            self.y = self.paragraph(overview.release, x, self.y + 2, 14, color=MUTED)
+        if overview.cast:
+            self.y = self.paragraph("声优  " + overview.cast, x, self.y, 14, color=MUTED)
+        if overview.synopsis:
+            self.y = self.paragraph("简介  " + overview.synopsis, x, self.y, 15)
+
+        footer_x = x
+        if overview.score:
+            self.label(x, self.y + 3, f"{overview.score} 分", 22, "#ff9052")
+            if overview.rating_count:
+                self.label(x, self.y + 30, overview.rating_count, 13, MUTED)
+            footer_x += max(self.width(overview.rating_count, 13), self.width(f"{overview.score} 分", 22)) + 20
+        if author:
+            avatar = _image(self.paths.get(author.avatar.origin)) if author.avatar else None
+            name = self.fit_text(author.name, 14, RIGHT - footer_x - 45)
+            label_x = footer_x + 11
+            badge_width = self.width(name, 14) + (47 if avatar else 22)
+            self.reserve(self.y + 42)
+            self.draw.rounded_rectangle((footer_x, self.y + 4, footer_x + badge_width, self.y + 36), 6, fill="#f1f2f3")
+            if avatar:
+                self.paste(avatar, label_x, self.y + 8, 24, 24, circle=True)
+                label_x += 29
+            self.label(label_x, self.y + 13, name, 14, "#fb7299")
+        if overview.score or author:
+            self.y += 47
+        if poster is not None:
+            self.y = max(self.y, top + poster_height)
+        self.y += 18
 
     def avatar(self, comment: BilibiliComment, x: int, y: int, size: int):
         avatar = self.media(comment.avatar)
@@ -262,6 +314,8 @@ async def render_bilibili_card(result, details, config, load_media) -> Image.Ima
         sources[result.author.avatar.origin] = None
     if cover := details.cover or (result.video_contents[0].cover if result.video_contents else None):
         sources[cover.origin] = None
+    if details.bangumi_overview and (poster := details.bangumi_overview.poster):
+        sources[poster.origin] = None
 
     async def load(source):
         try:

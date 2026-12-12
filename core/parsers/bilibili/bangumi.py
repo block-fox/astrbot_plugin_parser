@@ -12,7 +12,7 @@ from bilibili_api.video import VideoQuality
 from ...downloaders import AiohttpDownloader
 from ...exception import ContentUnavailableError, DownloadException, DownloadLimitException, SizeLimitException
 from ...models import Author, ImageContent, MediaSource, ParseResult, SendGroup, VideoContent
-from ...models.bilibili import BangumiEpisode, BangumiSelection, BilibiliDetails
+from ...models.bilibili import BangumiEpisode, BangumiOverview, BangumiSelection, BilibiliDetails
 from ...utils.transcode import transcode_video_audio_to_lc
 from .common import WEB_BASE_URL
 from .presentation import _number, _optional, _record, parse_comment
@@ -48,6 +48,15 @@ def _episode(row: dict, fallback_cover: str) -> BangumiEpisode:
         published=_number(row.get("pub_time")) or None,
         requires_vip="会员" in badge or (not badge and _number(row.get("status")) == 13),
     )
+
+
+def _count(value: object, label: str) -> str:
+    number = _number(value)
+    if number >= 100_000_000:
+        return f"{number / 100_000_000:.1f} 亿{label}"
+    if number >= 10_000:
+        return f"{number / 10_000:.1f} 万{label}"
+    return f"{number:,} {label}"
 
 
 class Bangumi:
@@ -117,6 +126,26 @@ class Bangumi:
         description = "\n".join(filter(None, (intro, f"评分 {score}" if score is not None else "", latest)))
         cover = self._cover(episode.cover if episode else season_cover)
         details = await self._presentation(data, episode, cover)
+        stats = _record(data.get("stat"))
+        published = str(_record(data.get("publish")).get("pub_time") or "")[:4]
+        rating_count = _record(data.get("rating")).get("count")
+        details.bangumi_overview = BangumiOverview(
+            title=title,
+            poster=self._cover(season_cover),
+            audience=" · ".join(filter(None, (
+                _count(stats["views"], "播放") if "views" in stats else "",
+                _count(stats["danmakus"], "弹幕") if "danmakus" in stats else "",
+                str(stats.get("follow_text") or ""),
+            ))),
+            release=" · ".join(filter(None, (
+                " / ".join(details.tags), published if published.isdecimal() else "",
+                latest.replace(",", "，"),
+            ))),
+            cast=" / ".join(line.strip() for line in str(data.get("actors") or "").splitlines() if line.strip()),
+            synopsis=intro,
+            score=str(score) if score is not None else "",
+            rating_count=_count(rating_count, "人评分") if rating_count else "",
+        )
         uploader = _record(data.get("up_info"))
         author = (
             Author(str(uploader["uname"]), avatar=self._cover(cover_url(uploader.get("avatar"))))

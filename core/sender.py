@@ -377,9 +377,13 @@ class MessageSender:
             metadata, actions, tags, comments = details.text_sections(result.timestamp, self.cfg.timezone)
             author_section = "\n".join(filter(None, (author, result.author.description if result.author else "")))
             summary = f"AI 总结\n{result.extra_info}" if result.extra_info else ""
+            description = (
+                "\n".join(details.bangumi_overview.text_lines())
+                if details.bangumi_overview else result.text
+            )
             return "\n\n".join(filter(None, (
                 result.url, result.title, author_section, metadata, actions,
-                result.text, tags, summary, comments,
+                description, "" if details.bangumi_overview else tags, summary, comments,
             )))
         timestamp = result.formatted_datetime()
         byline = " · ".join(filter(None, (author, timestamp)))

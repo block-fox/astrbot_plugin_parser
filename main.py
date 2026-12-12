@@ -2,6 +2,7 @@ import re
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from functools import partial
+from sys import maxsize
 from time import monotonic
 
 from astrbot.api import logger
@@ -43,6 +44,9 @@ class BangumiMenu:
     expires_at: float
     select_episode: bool = False
     busy: bool = False
+
+
+BANGUMI_MENU_SECONDS = 10 * 60
 
 
 class ParserPlugin(Star):
@@ -327,10 +331,10 @@ class ParserPlugin(Star):
             await self.sender.search_selections.cancel(event)
             now = monotonic()
             for key, menu in list(self.bangumi_menus.items()):
-                if menu.expires_at <= now and not menu.busy:
+                if menu.expires_at + BANGUMI_MENU_SECONDS <= now and not menu.busy:
                     self.bangumi_menus.pop(key)
             key = self._bangumi_key(event)
-            menu = BangumiMenu(selection, now + self.cfg.search.timeout)
+            menu = BangumiMenu(selection, now + BANGUMI_MENU_SECONDS)
             self.bangumi_menus[key] = menu
             try:
                 await event.send(event.plain_result("若要下载本集请回 1，查看其他剧集请回 2"))
@@ -347,15 +351,22 @@ class ParserPlugin(Star):
         menu = self.bangumi_menus.get(key)
         if menu is None:
             return False
-        if not menu.busy and menu.expires_at <= monotonic():
-            self.bangumi_menus.pop(key)
-            return False
         number = int(text)
         selection = menu.selection
         if not 1 <= number <= (len(selection.episodes) if menu.select_episode else 2):
             return False
+        now = monotonic()
+        if not menu.busy and menu.expires_at <= now:
+            self.bangumi_menus.pop(key)
+            if now >= menu.expires_at + BANGUMI_MENU_SECONDS:
+                return False
+            event.stop_event()
+            await event.send(event.plain_result("番剧选单已过期，请重新发送番剧链接"))
+            return True
         event.stop_event()
         if menu.busy:
+            if not menu.select_episode and number == 1:
+                await event.send(event.plain_result("本集正在处理，请稍候"))
             return True
         menu.busy = True
         try:
@@ -380,7 +391,11 @@ class ParserPlugin(Star):
                     await event.send(response)
                     menu.select_episode = True
             else:
-                result = await self.service.download_bangumi(selection.episode)
+                episode = selection.episode
+                episode_name = f"《{selection.title}》{episode.label}"
+                await event.send(event.plain_result(f"正在准备下载{episode_name}，完成后会发送视频"))
+                logger.info("Started requested Bilibili episode download (ep%s)", episode.id)
+                result = await self.service.download_bangumi(episode)
                 if self.bangumi_menus.get(key) is menu:
                     if not await self.sender.send_parse_result(event, result):
                         await event.send(event.plain_result("本集视频发送失败，请稍后回复 1 重试"))
@@ -393,8 +408,18 @@ class ParserPlugin(Star):
                 await event.send(event.plain_result("剧集处理失败，请稍后重试"))
         finally:
             menu.busy = False
-            menu.expires_at = monotonic() + self.cfg.search.timeout
+            menu.expires_at = monotonic() + BANGUMI_MENU_SECONDS
         return True
+
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=maxsize)
+    async def on_bangumi_reply(self, event: AstrMessageEvent) -> None:
+        """Route a numbered reply before ordinary chat handlers."""
+        if self._parser_allowed(event.unified_msg_origin):
+            await self._handle_bangumi_reply(event, event.message_str)
+
+    def _parser_allowed(self, session_id: str) -> bool:
+        rules = self.cfg.rules
+        return (not rules.whitelist or session_id in rules.whitelist) and session_id not in rules.blacklist
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("扫码登录")
@@ -438,19 +463,15 @@ class ParserPlugin(Star):
     async def on_message(self, event: AstrMessageEvent) -> None:
         """监听消息，检测链接"""
         session_id = event.unified_msg_origin
-        rules = self.cfg.rules
-        if (rules.whitelist and session_id not in rules.whitelist) or (
-            session_id in rules.blacklist
-        ):
+        if not self._parser_allowed(session_id):
             return
+        rules = self.cfg.rules
 
         chain = event.get_messages()
         if not chain:
             return
 
         text = event.message_str
-        if await self._handle_bangumi_reply(event, text):
-            return
         self_id = event.get_self_id()
         mentioned_ids: set[str] = set()
         for seg in chain:

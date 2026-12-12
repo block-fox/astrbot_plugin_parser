@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from bilibili_api.video import VideoCodecs, VideoQuality
 
+from data.plugins.astrbot_plugin_parser import main as parser_main
 from data.plugins.astrbot_plugin_parser.main import ParserPlugin
 from data.plugins.astrbot_plugin_parser.core.exception import DownloadException
 from data.plugins.astrbot_plugin_parser.core.models import MediaSource, VideoContent
@@ -19,9 +20,14 @@ EPISODE = BangumiEpisode(1, "1", "第一集", "", "会员", 4, 5, "", 21 * 60, N
 
 
 @pytest.mark.asyncio
-async def test_bangumi_menu_is_scoped_and_returns_to_download_prompt():
+async def test_bangumi_menu_is_scoped_and_returns_to_download_prompt(monkeypatch):
     plugin = ParserPlugin.__new__(ParserPlugin)
-    plugin.cfg = SimpleNamespace(search=SimpleNamespace(timeout=60))
+    plugin.cfg = SimpleNamespace(
+        search=SimpleNamespace(timeout=60),
+        rules=SimpleNamespace(whitelist=[], blacklist=[]),
+    )
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(parser_main, "monotonic", clock)
     plugin.bangumi_menus = {}
     plugin.sender = SimpleNamespace(
         search_selections=SimpleNamespace(cancel=AsyncMock()),
@@ -53,9 +59,21 @@ async def test_bangumi_menu_is_scoped_and_returns_to_download_prompt():
     assert await plugin._handle_bangumi_reply(owner, "2")
     plugin.service.parse_url.assert_awaited_once_with(other.url)
     owner.send.assert_awaited_with("若要下载本集请回 1，查看其他剧集请回 2")
-    assert await plugin._handle_bangumi_reply(owner, "1")
+    clock.return_value += 90
+    owner.message_str = "1"
+
+    async def download(_episode):
+        assert owner.send.await_args.args[0].startswith("正在准备下载")
+        return downloaded
+
+    plugin.service.download_bangumi.side_effect = download
+    await plugin.on_bangumi_reply(owner)
     plugin.service.download_bangumi.assert_awaited_once_with(other)
     plugin.sender.send_parse_result.assert_awaited_with(owner, downloaded)
+    clock.return_value += parser_main.BANGUMI_MENU_SECONDS + 1
+    await plugin.on_bangumi_reply(owner)
+    owner.send.assert_awaited_with("番剧选单已过期，请重新发送番剧链接")
+    plugin.service.download_bangumi.assert_awaited_once()
 
 
 @pytest.mark.asyncio
