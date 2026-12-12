@@ -417,7 +417,13 @@ class MessageSender:
             )
             chains = [[segment] for segment in preview_segments]
             if copyable_text := self._copyable_card_text(result):
-                chains.append([Plain(copyable_text)])
+                text = Plain(copyable_text)
+                if isinstance(event, AiocqhttpMessageEvent):
+                    chains.append([
+                        Node(uin=event.get_self_id(), name="解析文本", content=[text])
+                    ])
+                else:
+                    chains.append([text])
             if result.merge_video_messages and isinstance(event, AiocqhttpMessageEvent):
                 video_chains = [chain for batch in await gather(*video_tasks) for chain in batch]
                 if video_chains:

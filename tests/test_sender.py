@@ -465,7 +465,9 @@ async def test_bilibili_sends_preview_while_both_videos_are_loading(
         assert await wait_for(delivery, 3)
     preview, high_label, high, low_label, low = [args[0][0] for args, _ in event.send.call_args_list]
     assert isinstance(preview.nodes[0].content[0], Image)
-    assert preview.nodes[1].content[0].text == "视频标题\n\n视频简介"
+    [text_node] = preview.nodes[1].content
+    assert text_node.name == "解析文本"
+    assert text_node.content[0].text == "视频标题\n\n视频简介"
     assert high_label.text == "高清版视频（4K）：" and high.file.endswith("/high.mp4")
     assert low_label.text == "低清版视频（1080P）：" and low.file.endswith("/low.mp4")
 
@@ -531,9 +533,12 @@ async def test_bilibili_sends_native_videos_when_merged_forward_is_rejected(
     payload = first_call.kwargs
     nodes = [node["data"]["content"][0] for node in payload["messages"]]
     assert [node["type"] for node in nodes] == [
-        "image", "text", "text", "video", "text", "video",
+        "image", "node", "text", "video", "text", "video",
     ]
-    text = nodes[1]["data"]["text"]
+    assert nodes[1]["data"]["nickname"] == "解析文本"
+    [inner_text] = nodes[1]["data"]["content"]
+    assert inner_text["type"] == "text"
+    text = inner_text["data"]["text"]
     assert text.startswith(result.url + "\n\n")
     assert "作者简介" in text
     assert "7 人在看" in text
@@ -550,8 +555,9 @@ async def test_bilibili_sends_native_videos_when_merged_forward_is_rejected(
     if reject_video:
         fallback = bot.call_action.await_args_list[1].kwargs["messages"]
         assert [node["data"]["content"][0]["type"] for node in fallback] == [
-            "image", "text", "text", "text",
+            "image", "node", "text", "text",
         ]
+        assert fallback[1]["data"]["content"] == [nodes[1]]
         assert [
             call.kwargs["message"][0]["data"]["file"]
             for call in bot.send_group_msg.await_args_list
