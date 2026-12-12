@@ -14,6 +14,7 @@ from data.plugins.astrbot_plugin_parser.core.exception import DownloadException,
 from data.plugins.astrbot_plugin_parser.core.models import MediaSource, VideoContent
 from data.plugins.astrbot_plugin_parser.core.models.bilibili import BangumiEpisode, BangumiSelection
 from data.plugins.astrbot_plugin_parser.core.parsers.bilibili import BilibiliParser
+from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.bangumi import BangumiDownloadOption
 from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.parser import VideoStreams
 
 
@@ -30,6 +31,7 @@ async def test_bangumi_menu_is_scoped_and_returns_to_download_prompt(monkeypatch
     clock = Mock(return_value=100)
     monkeypatch.setattr(parser_main, "monotonic", clock)
     plugin.bangumi_menus = {}
+    plugin.bangumi_downloads = {}
     plugin.sender = SimpleNamespace(
         search_selections=SimpleNamespace(cancel=AsyncMock()),
         send_parse_result=AsyncMock(return_value=True),
@@ -39,9 +41,17 @@ async def test_bangumi_menu_is_scoped_and_returns_to_download_prompt(monkeypatch
     first_result = SimpleNamespace(bangumi=BangumiSelection("番剧", EPISODE, (EPISODE, other)))
     next_result = SimpleNamespace(bangumi=replace(first_result.bangumi, episode=other))
     downloaded = object()
+    option = BangumiDownloadOption("720P 高清", VideoStreams(("video",)))
+    oversized = BangumiDownloadOption("4K 超高清", VideoStreams(("large-video",)))
+    bangumi = SimpleNamespace(
+        download_options=AsyncMock(return_value=(oversized, option)),
+        estimate_download=AsyncMock(side_effect=[1100 * parser_main.MIB, 42 * parser_main.MIB, 42 * parser_main.MIB]),
+        max_size=1024 * parser_main.MIB,
+        download=AsyncMock(return_value=downloaded),
+    )
     plugin.service = SimpleNamespace(
         parse_url=AsyncMock(return_value=next_result),
-        download_bangumi=AsyncMock(return_value=downloaded),
+        bangumi=Mock(return_value=bangumi),
         search_thumbnail=Mock(),
     )
 
@@ -63,18 +73,38 @@ async def test_bangumi_menu_is_scoped_and_returns_to_download_prompt(monkeypatch
     clock.return_value += 90
     owner.message_str = "1"
 
-    async def download(_episode):
-        assert owner.send.await_args.args[0].startswith("正在准备下载")
+    async def download(_episode, _option):
+        assert owner.send.await_args.args[0].startswith("正在开始下载")
         return downloaded
 
-    plugin.service.download_bangumi.side_effect = download
+    bangumi.download.side_effect = download
     await plugin.on_bangumi_reply(owner)
-    plugin.service.download_bangumi.assert_awaited_once_with(other)
+    bangumi.download_options.assert_awaited_once_with(other)
+    assert "2. 720P 高清" in owner.send.await_args.args[0]
+    bangumi.estimate_download.assert_not_awaited()
+    bangumi.download.assert_not_awaited()
+    assert await plugin._handle_bangumi_reply(owner, "1")
+    assert "预计 1,100.0 MiB" in owner.send.await_args.args[0]
+    assert "超过 1,024 MiB 上限" in owner.send.await_args.args[0]
+    assert await plugin._handle_bangumi_reply(owner, "确认下载")
+    bangumi.download.assert_not_awaited()
+    assert await plugin._handle_bangumi_reply(owner, "2")
+    assert "预计 42.0 MiB" in owner.send.await_args.args[0]
+    assert not await plugin._handle_bangumi_reply(stranger, "确认下载")
+    bangumi.download.assert_not_awaited()
+    assert await plugin._handle_bangumi_reply(owner, "取消下载")
+    assert not await plugin._handle_bangumi_reply(owner, "确认下载")
+    bangumi.download.assert_not_awaited()
+    assert await plugin._handle_bangumi_reply(owner, "1")
+    assert await plugin._handle_bangumi_reply(owner, "2")
+    assert await plugin._handle_bangumi_reply(owner, "确认下载")
+    await plugin.bangumi_downloads[plugin._bangumi_key(owner)][1]
+    bangumi.download.assert_awaited_once_with(other, option)
     plugin.sender.send_parse_result.assert_awaited_with(owner, downloaded)
     clock.return_value += parser_main.BANGUMI_MENU_SECONDS + 1
     await plugin.on_bangumi_reply(owner)
     owner.send.assert_awaited_with("番剧选单已过期，请重新发送番剧链接")
-    plugin.service.download_bangumi.assert_awaited_once()
+    bangumi.download.assert_awaited_once()
 
 
 @pytest.mark.asyncio

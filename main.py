@@ -1,4 +1,5 @@
 import re
+from asyncio import Task, create_task, gather
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from functools import partial
@@ -22,9 +23,11 @@ from astrbot.core.star.filter.command import GreedyStr
 from astrbot.core.utils.session_waiter import SessionController, session_waiter
 
 from .core.config import PluginConfig
+from .core.downloaders.progress import DownloadProgress, current_download
 from .core.exception import ParseException
 from .core.models import LoginStatus
 from .core.models.bilibili import BangumiSelection
+from .core.parsers.bilibili.bangumi import BangumiDownloadOption, MIB
 from .core.renderer import SearchCandidateRenderer
 from .core.sender import MessageSender
 from .core.service import ParserService
@@ -44,6 +47,8 @@ class BangumiMenu:
     expires_at: float
     select_episode: bool = False
     busy: bool = False
+    download_options: tuple[BangumiDownloadOption, ...] = ()
+    download_option: BangumiDownloadOption | None = None
 
 
 BANGUMI_MENU_SECONDS = 10 * 60
@@ -57,6 +62,7 @@ class ParserPlugin(Star):
         self.sender = MessageSender(self.cfg, self.service)
         self.search_renderer = SearchCandidateRenderer(self.cfg)
         self.bangumi_menus: dict[tuple[str, str], BangumiMenu] = {}
+        self.bangumi_downloads: dict[tuple[str, str], tuple[DownloadProgress, Task]] = {}
         self.arbiter = EmojiLikeArbiter()
         self.web_controller = WebController(context, self.cfg, self.service)
 
@@ -72,6 +78,10 @@ class ParserPlugin(Star):
 
     async def terminate(self) -> None:
         """Stop the parser service when AstrBot unloads the plugin."""
+        tasks = [task for _, task in self.bangumi_downloads.values()]
+        for task in tasks:
+            task.cancel()
+        await gather(*tasks, return_exceptions=True)
         await self.web_controller.close()
         await self.service.terminate()
 
@@ -345,15 +355,20 @@ class ParserPlugin(Star):
         return sent
 
     async def _handle_bangumi_reply(self, event: AstrMessageEvent, text: str) -> bool:
-        if not re.fullmatch(r"[0-9]{1,6}", text.strip()):
+        text = text.strip()
+        is_number = re.fullmatch(r"[0-9]{1,6}", text) is not None
+        if not is_number and text not in {"确认下载", "取消下载"}:
             return False
         key = self._bangumi_key(event)
         menu = self.bangumi_menus.get(key)
         if menu is None:
             return False
-        number = int(text)
+        number = int(text) if is_number else 0
         selection = menu.selection
-        if not 1 <= number <= (len(selection.episodes) if menu.select_episode else 2):
+        maximum = len(menu.download_options) or (len(selection.episodes) if menu.select_episode else 2)
+        if is_number and not 1 <= number <= maximum:
+            return False
+        if not is_number and not menu.download_options:
             return False
         now = monotonic()
         if not menu.busy and menu.expires_at <= now:
@@ -370,7 +385,38 @@ class ParserPlugin(Star):
             return True
         menu.busy = True
         try:
-            if menu.select_episode:
+            if text == "取消下载":
+                menu.download_options = ()
+                menu.download_option = None
+                await event.send(event.plain_result("已取消下载。回 1 可重新选择画质，回 2 查看其他剧集。"))
+            elif text == "确认下载":
+                if menu.download_option is None:
+                    await event.send(event.plain_result("请先回复画质编号。"))
+                elif job := self.bangumi_downloads.get(key):
+                    await event.send(event.plain_result(job[0].summary()))
+                else:
+                    title = f"《{selection.title}》{selection.episode.label}"
+                    progress = DownloadProgress(title)
+                    task = create_task(self._download_bangumi(event, selection, menu.download_option, progress))
+                    self.bangumi_downloads[key] = (progress, task)
+                    menu.download_option = None
+                    menu.download_options = ()
+            elif menu.download_options:
+                menu.download_option = None
+                option = menu.download_options[number - 1]
+                bangumi = self.service.bangumi()
+                size = await bangumi.estimate_download(option)
+                if self.bangumi_menus.get(key) is menu:
+                    estimate = f"预计 {size / MIB:,.1f} MiB（含音频）" if size is not None else "B 站暂未提供媒体大小"
+                    exceeds_limit = size is not None and size > bangumi.max_size
+                    if exceeds_limit:
+                        prompt = f"超过 {bangumi.max_size / MIB:,.0f} MiB 上限，请回复其他画质编号或「取消下载」。"
+                    else:
+                        prompt = "回复「确认下载」开始，或回复「取消下载」。"
+                    await event.send(event.plain_result(f"{option.label} · {estimate}\n{prompt}"))
+                    if not exceeds_limit:
+                        menu.download_option = option
+            elif menu.select_episode:
                 result = await self.service.parse_url(selection.episodes[number - 1].url)
                 if self.bangumi_menus.get(key) is menu:
                     await self._send_chat_result(event, result)
@@ -391,14 +437,14 @@ class ParserPlugin(Star):
                     await event.send(response)
                     menu.select_episode = True
             else:
-                episode = selection.episode
-                episode_name = f"《{selection.title}》{episode.label}"
-                await event.send(event.plain_result(f"正在准备下载{episode_name}，完成后会发送视频"))
-                logger.info("Started requested Bilibili episode download (ep%s)", episode.id)
-                result = await self.service.download_bangumi(episode)
-                if self.bangumi_menus.get(key) is menu:
-                    if not await self.sender.send_parse_result(event, result):
-                        await event.send(event.plain_result("本集视频发送失败，请稍后回复 1 重试"))
+                if job := self.bangumi_downloads.get(key):
+                    await event.send(event.plain_result(job[0].summary()))
+                else:
+                    options = await self.service.bangumi().download_options(selection.episode)
+                    if self.bangumi_menus.get(key) is menu:
+                        lines = [f"{index}. {option.label}" for index, option in enumerate(options, 1)]
+                        await event.send(event.plain_result("\n".join(["请选择下载画质，回复编号", *lines])))
+                        menu.download_options = options
         except ParseException as exc:
             if self.bangumi_menus.get(key) is menu:
                 await event.send(event.plain_result(exc.message))
@@ -410,6 +456,63 @@ class ParserPlugin(Star):
             menu.busy = False
             menu.expires_at = monotonic() + BANGUMI_MENU_SECONDS
         return True
+
+    async def _download_bangumi(
+        self, event: AstrMessageEvent, selection: BangumiSelection,
+        option: BangumiDownloadOption, progress: DownloadProgress,
+    ) -> None:
+        key = self._bangumi_key(event)
+        scope = current_download.set(progress)
+        try:
+            await event.send(event.plain_result(
+                f"正在开始下载{progress.title}（{option.label}）。发送 /下载进度 查看，/暂停下载 暂停。"
+            ))
+            await progress.wait()
+            result = await self.service.bangumi().download(selection.episode, option)
+            if not await self.sender.send_parse_result(event, result):
+                await event.send(event.plain_result("本集视频发送失败，请稍后回复 1 重试"))
+        except ParseException as exc:
+            await event.send(event.plain_result(exc.message))
+        except Exception as exc:
+            logger.warning("Bilibili episode download failed (ep%s): %s", selection.episode.id, type(exc).__name__)
+            await event.send(event.plain_result("剧集下载失败，请稍后重试"))
+        finally:
+            current_download.reset(scope)
+            self.bangumi_downloads.pop(key, None)
+
+    @filter.command("下载进度")
+    async def bangumi_download_progress(self, event: AstrMessageEvent):
+        """Show the requested episode's current download stage and bytes."""
+        job = self.bangumi_downloads.get(self._bangumi_key(event))
+        yield event.plain_result(job[0].summary() if job else "当前没有进行中的番剧下载")
+
+    @filter.command("暂停下载")
+    async def pause_bangumi_download(self, event: AstrMessageEvent):
+        """Pause the caller's episode download in this conversation."""
+        job = self.bangumi_downloads.get(self._bangumi_key(event))
+        if not job:
+            yield event.plain_result("当前没有进行中的番剧下载")
+            return
+        progress = job[0]
+        if progress.sending:
+            yield event.plain_result("本集已下载完成，正在发送到 QQ")
+            return
+        await progress.pause()
+        yield event.plain_result(f"{progress.summary()}\n发送 /继续下载 恢复。")
+
+    @filter.command("继续下载")
+    async def resume_bangumi_download(self, event: AstrMessageEvent):
+        """Resume the caller's paused episode download."""
+        job = self.bangumi_downloads.get(self._bangumi_key(event))
+        if not job:
+            yield event.plain_result("当前没有进行中的番剧下载")
+            return
+        progress = job[0]
+        if not progress.paused:
+            yield event.plain_result(progress.summary())
+            return
+        progress.resume()
+        yield event.plain_result(f"已继续下载{progress.title}")
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=maxsize)
     async def on_bangumi_reply(self, event: AstrMessageEvent) -> None:

@@ -2,6 +2,7 @@
 
 from asyncio import Lock, Semaphore, gather, timeout
 from contextlib import suppress
+from dataclasses import dataclass
 from re import fullmatch
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -11,6 +12,7 @@ from aiohttp import ClientError, ClientTimeout
 from bilibili_api.video import VideoQuality
 
 from ...downloaders import AiohttpDownloader
+from ...downloaders.progress import current_download
 from ...exception import ContentUnavailableError, DownloadException, DownloadLimitException, SizeLimitException
 from ...models import Author, ImageContent, MediaSource, ParseResult, SendGroup, VideoContent
 from ...models.bilibili import BangumiEpisode, BangumiOverview, BangumiSelection, BilibiliDetails
@@ -24,6 +26,12 @@ if TYPE_CHECKING:
 
 API = "https://api.bilibili.com"
 MIB = 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class BangumiDownloadOption:
+    label: str
+    streams: "VideoStreams"
 
 
 def cover_url(value: object) -> str:
@@ -229,8 +237,7 @@ class Bangumi:
             ))
         return _record(response.get("data"))
 
-    async def download(self, episode: BangumiEpisode) -> ParseResult:
-        """Prepare full episode variants using the configured account's playback access."""
+    async def _authorized_playback(self, episode: BangumiEpisode) -> dict:
         if episode.duration and episode.duration > self.max_duration:
             raise DownloadLimitException("本集超过番剧下载时长限制")
         credential = await self.parser.login.credential
@@ -251,8 +258,53 @@ class Bangumi:
             if _number(account.get("vipStatus", vip.get("status"))) != 1:
                 raise DownloadException("Cookie 所属账号没有大会员，无法下载本集")
 
+        return await self._playback(episode, cookies)
+
+    async def download_options(self, episode: BangumiEpisode) -> tuple[BangumiDownloadOption, ...]:
+        data = await self._authorized_playback(episode)
+        if not data.get("dash"):
+            stream = self.parser._select_streams(data, self.parser.video_quality)
+            return (BangumiDownloadOption("原始画质", stream),)
+        available = {
+            _number(row.get("id")) for row in _record(data.get("dash")).get("video") or []
+            if isinstance(row, dict)
+        }
+        options = []
+        for quality in sorted(VideoQuality, key=lambda value: value.value, reverse=True):
+            if quality.value not in available or quality.value > self.parser.video_quality.value:
+                continue
+            with suppress(DownloadException):
+                streams = self.parser._select_streams(data, quality)
+                if streams.quality == quality:
+                    label = self.parser._quality_label(streams, "").strip("（）")
+                    options.append(BangumiDownloadOption(label, streams))
+        if not options:
+            raise DownloadException("本集没有可选的下载画质")
+        return tuple(options)
+
+    async def estimate_download(self, option: BangumiDownloadOption) -> int | None:
+        sizes = await self._track_sizes(option.streams)
+        return sum(sizes) if all(sizes) else None
+
+    async def download(
+        self, episode: BangumiEpisode, option: BangumiDownloadOption | None = None
+    ) -> ParseResult:
+        """Prepare the confirmed quality, or use the configured automatic variants."""
+        if option is not None:
+            video = self._variant(episode, option.streams, {})
+            async with self._download_slots:
+                await video.get_path()
+            return self.parser.result(
+                url=episode.url,
+                send_groups=[
+                    SendGroup(render_card=False),
+                    SendGroup(contents=[video], label=f"视频（{option.label}）"),
+                ],
+                merge_video_messages=True,
+                media_max_size=self.max_size,
+            )
         async with self._download_slots:
-            data = await self._playback(episode, cookies)
+            data = await self._authorized_playback(episode)
             sources: dict[tuple[str, ...], MediaSource] = {}
             high, high_content, size = await self._high_variant(episode, data, sources)
             high_only = (
@@ -367,6 +419,10 @@ class Bangumi:
 
         async def load():
             async with lock:
+                progress = current_download.get()
+                if progress is not None:
+                    await progress.wait()
+                    progress.begin_variant(self.parser._quality_label(streams, "下载"))
                 converted = output.with_name(f"{output.stem}_lc.mp4")
                 if converted.is_file():
                     path = converted
@@ -377,6 +433,8 @@ class Bangumi:
                 if path.stat().st_size > self.max_size:
                     path.unlink(missing_ok=True)
                     raise SizeLimitException
+                if progress is not None:
+                    progress.stage = "处理音视频"
                 ready = path if path == converted else await transcode_video_audio_to_lc(path)
                 if ready.stat().st_size > self.max_size:
                     ready.unlink(missing_ok=True)
@@ -385,7 +443,7 @@ class Bangumi:
 
         return VideoContent(MediaSource(load), duration=episode.duration, title=episode.title)
 
-    async def _check_track_sizes(self, streams: "VideoStreams") -> None:
+    async def _track_sizes(self, streams: "VideoStreams") -> list[int]:
         async def size(url: str) -> int:
             headers = {**self.parser.headers, "Range": "bytes=0-0", "Accept-Encoding": "identity"}
             try:
@@ -394,11 +452,19 @@ class Bangumi:
                         matched = fullmatch(r"bytes 0-0/(\d+)", response.headers.get("Content-Range", ""))
                         if matched:
                             return int(matched[1])
+                    if (
+                        response.status == 200
+                        and response.headers.get("Content-Encoding", "identity").lower() == "identity"
+                    ):
+                        return response.content_length or 0
             except (ClientError, TimeoutError):
                 pass
             return 0
 
-        sizes = await gather(size(streams.video[0]), *(size(url) for url in streams.audio[:1]))
+        return await gather(size(streams.video[0]), *(size(url) for url in streams.audio[:1]))
+
+    async def _check_track_sizes(self, streams: "VideoStreams") -> None:
+        sizes = await self._track_sizes(streams)
         # The final MP4 is checked again after merging and audio conversion.
         if sum(sizes) > self.max_size:
             raise SizeLimitException

@@ -1,7 +1,6 @@
 """Download media over HTTP using aiohttp."""
 
 from asyncio import Semaphore, create_task, ensure_future, gather
-from functools import partial
 from pathlib import Path
 from re import fullmatch
 from tempfile import TemporaryDirectory
@@ -18,6 +17,7 @@ from ..utils.media_files import generate_file_name
 from ..utils.transcode import merge_av
 from .base import BaseDownloader
 from .common import defer_media, download_http
+from .progress import TransferProgress, current_download
 
 
 class AiohttpDownloader(BaseDownloader):
@@ -93,13 +93,21 @@ class AiohttpDownloader(BaseDownloader):
             The media source for the cached file.
         """
         request_headers = self.default_headers if headers is None else headers
+        download = self._download_parallel if parallel else self._download_once
+
+        async def transfer(candidate: str, path: Path) -> str | None:
+            control = current_download.get()
+            if control is None:
+                return await download(candidate, path, headers=request_headers)
+            track = TransferProgress()
+            control.tracks[file_name or url] = track
+            await control.wait()
+            return await download(candidate, path, headers=request_headers, track=track)
+
         return download_http(
             url,
             self.cfg.temp_dir,
-            partial(
-                self._download_parallel if parallel else self._download_once,
-                headers=request_headers,
-            ),
+            transfer,
             file_name=file_name,
             default_suffix=default_suffix,
             retries=self.cfg.network.download_retry_times
@@ -110,7 +118,8 @@ class AiohttpDownloader(BaseDownloader):
         )
 
     async def _download_parallel(
-        self, url: str, path: Path, *, headers: dict[str, str]
+        self, url: str, path: Path, *, headers: dict[str, str],
+        track: TransferProgress | None = None,
     ) -> str | None:
         """Fetch large, range-capable objects in up to four parallel pieces."""
         range_headers = {**headers, "Accept-Encoding": "identity"}
@@ -135,11 +144,13 @@ class AiohttpDownloader(BaseDownloader):
 
             async with aiofiles.open(path, "wb") as file:
                 await file.truncate(size)
+            if track is not None:
+                track.total = size
             part_size = (size + 3) // 4
             tasks = [
                 create_task(
                     self._download_range(
-                        url, path, range_headers, start, min(start + part_size, size), size
+                        url, path, range_headers, start, min(start + part_size, size), size, track
                     )
                 )
                 for start in range(0, size, part_size)
@@ -153,11 +164,19 @@ class AiohttpDownloader(BaseDownloader):
                 await gather(*tasks, return_exceptions=True)
             return content_type
         except (ClientError, TimeoutError):
-            return await self._download_once(url, path, headers=headers)
+            if track is not None:
+                track.received = 0
+                track.total = None
+            return await self._download_once(url, path, headers=headers, track=track)
 
     async def _download_range(
-        self, url: str, path: Path, headers: dict[str, str], start: int, stop: int, size: int
+        self, url: str, path: Path, headers: dict[str, str], start: int, stop: int, size: int,
+        track: TransferProgress | None = None,
     ) -> None:
+        if track is not None:
+            async with self._range_slots:
+                await self._copy_controlled(url, path, headers, track, start=start, stop=stop, size=size)
+            return
         async with self._range_slots, self.client.get(
             url, headers={**headers, "Range": f"bytes={start}-{stop - 1}"}
         ) as response:
@@ -179,7 +198,8 @@ class AiohttpDownloader(BaseDownloader):
                     raise ClientError("CDN returned an incomplete byte range")
 
     async def _download_once(
-        self, url: str, path: Path, *, headers: dict[str, str]
+        self, url: str, path: Path, *, headers: dict[str, str],
+        track: TransferProgress | None = None,
     ) -> str | None:
         """Stream one response to the temporary path supplied by the cache.
 
@@ -197,6 +217,8 @@ class AiohttpDownloader(BaseDownloader):
             ZeroSizeException: The server declares an empty response.
         """
 
+        if track is not None:
+            return await self._copy_controlled(url, path, headers, track)
         async with self.client.get(
             url, headers=headers, allow_redirects=True
         ) as response:
@@ -235,6 +257,86 @@ class AiohttpDownloader(BaseDownloader):
                     f"HTTP payload incomplete {downloaded}/{content_length}"
                 )
             return response.headers.get("Content-Type")
+
+    async def _copy_controlled(
+        self, url: str, path: Path, headers: dict[str, str], track: TransferProgress,
+        *, start: int = 0, stop: int | None = None, size: int | None = None,
+    ) -> str | None:
+        """Continue a paused transfer from the last written byte."""
+        control = current_download.get()
+        assert control is not None
+        offset = start
+        content_type = None
+        request_headers = {**headers, "Accept-Encoding": "identity"}
+        while stop is None or offset < stop:
+            await control.wait()
+            generation = control.generation
+            request = request_headers.copy()
+            if stop is not None:
+                request["Range"] = f"bytes={offset}-{stop - 1}"
+            elif offset:
+                request["Range"] = f"bytes={offset}-"
+            try:
+                async with self.client.get(url, headers=request) as response, control.observe(response):
+                    if generation != control.generation:
+                        continue
+                    response.raise_for_status()
+                    content_type = response.headers.get("Content-Type")
+                    length = response.content_length
+                    if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                        if stop is not None or response.status == 206:
+                            raise ClientError("Encoded byte range")
+                        length = None
+                    if stop is not None:
+                        if response.status != 206 or response.headers.get("Content-Range") != f"bytes {offset}-{stop - 1}/{size}":
+                            raise ClientError("CDN returned an unexpected byte range")
+                        end = stop
+                    elif offset and response.status == 206:
+                        match = fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+                        if not match or int(match[1]) != offset or int(match[2]) + 1 != int(match[3]):
+                            raise ClientError("CDN returned an unexpected resumed range")
+                        end = int(match[3])
+                        if track.total is not None and end != track.total:
+                            raise ClientError("CDN changed the file length")
+                        track.total = end
+                    else:
+                        if response.status != 200:
+                            raise ClientError("CDN returned an unexpected full-file response")
+                        # A server that ignores Range requires restarting this track.
+                        offset = track.received = 0
+                        end = track.total = length
+                        etag = response.headers.get("ETag")
+                        if etag and not etag.startswith("W/"):
+                            request_headers["If-Range"] = etag
+                    if end == 0:
+                        raise ZeroSizeException
+                    if end is not None and end > self.max_size:
+                        raise SizeLimitException
+
+                    mode = "r+b" if stop is not None or offset else "wb"
+                    async with aiofiles.open(path, mode) as file:
+                        await file.seek(offset)
+                        async for chunk in response.content.iter_chunked(1024 * 1024):
+                            if generation != control.generation:
+                                break
+                            next_offset = offset + len(chunk)
+                            if next_offset > self.max_size:
+                                raise SizeLimitException
+                            if end is not None and next_offset > end:
+                                raise ClientError("CDN sent extra bytes")
+                            await file.write(chunk)
+                            offset = next_offset
+                            track.received += len(chunk)
+                    if end is not None and offset == end:
+                        return content_type
+                    if generation == control.generation:
+                        if end is not None and offset != end:
+                            raise ClientError("CDN returned an incomplete response")
+                        return content_type
+            except (ClientError, TimeoutError):
+                if generation == control.generation:
+                    raise
+        return content_type
 
     async def download_imgs_without_raise(
         self,
@@ -308,5 +410,8 @@ class AiohttpDownloader(BaseDownloader):
                     if not task.done():
                         task.cancel()
                 await gather(video, audio, return_exceptions=True)
+            if control := current_download.get():
+                await control.wait()
+                control.stage = "合并音视频"
             await merge_av(v_path=v_path, a_path=a_path, output_path=output_path)
         return output_path

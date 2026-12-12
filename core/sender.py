@@ -34,6 +34,7 @@ from astrbot.core.platform.sources.qqofficial.qqofficial_message_event import (
 )
 
 from .config import PluginConfig
+from .downloaders.progress import current_download
 from .exception import (
     DownloadLimitException,
     DurationLimitException,
@@ -413,6 +414,11 @@ class MessageSender:
 
         video_tasks = [create_task(prepare(group)) for group in videos]
         try:
+            if progress := current_download.get():
+                await gather(*video_tasks)
+                await progress.wait()
+                progress.sending = True
+                progress.stage = "已下载，正在发送到 QQ"
             preview_segments = await self._build_segments(
                 result,
                 preview.contents,

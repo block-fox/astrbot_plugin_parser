@@ -12,6 +12,92 @@ from data.plugins.astrbot_plugin_parser.core.downloaders import (
     CurlCffiDownloader,
 )
 from data.plugins.astrbot_plugin_parser.core.exception import DownloadException
+from data.plugins.astrbot_plugin_parser.core.downloaders.progress import (
+    DownloadProgress,
+    current_download,
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("parallel", "supports_range"), [(True, True), (False, True), (False, False)])
+async def test_pause_closes_transfers_and_resume_preserves_the_media(
+    make_parser_config, parallel, supports_range
+):
+    payload = bytes(range(251)) * 36_000
+    requests = []
+    active = 0
+
+    async def respond(request):
+        nonlocal active
+        byte_range = request.headers.get("Range")
+        requests.append(byte_range)
+        start, end = 0, len(payload) - 1
+        headers = {}
+        if byte_range and supports_range:
+            first, last = byte_range.removeprefix("bytes=").split("-")
+            start, end = int(first), int(last) if last else end
+            headers["Content-Range"] = f"bytes {start}-{end}/{len(payload)}"
+        response = web.StreamResponse(status=206 if headers else 200, headers=headers)
+        response.content_length = end - start + 1
+        await response.prepare(request)
+        active += 1
+        try:
+            for offset in range(start, end + 1, 64 * 1024):
+                await response.write(payload[offset:min(offset + 64 * 1024, end + 1)])
+                await asyncio.sleep(.005)
+        except ConnectionError:
+            pass
+        finally:
+            active -= 1
+        return response
+
+    async def wait_until(predicate):
+        async with asyncio.timeout(5):
+            while not predicate():
+                await asyncio.sleep(.005)
+
+    app = web.Application()
+    app.router.add_get("/video", respond)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    downloader = AiohttpDownloader(make_parser_config("bilibili"))
+    progress = DownloadProgress("Episode")
+    context = current_download.set(progress)
+    task = None
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        media = downloader.download(
+            f"http://127.0.0.1:{port}/video", file_name="video.mp4", parallel=parallel,
+        )
+        task = asyncio.create_task(media.get_path())
+        await wait_until(lambda: task.done() or (
+            (track := progress.tracks.get("video.mp4")) and track.received >= 512 * 1024
+        ))
+        if task.done():
+            await task
+            pytest.fail("The download completed before it could be paused")
+        original_requests = requests.copy()
+        await progress.pause()
+        await wait_until(lambda: active == 0)
+        received = progress.tracks["video.mp4"].received
+        await asyncio.sleep(.025)
+        assert progress.paused and not task.done()
+        assert progress.tracks["video.mp4"].received == received
+        assert requests == original_requests
+        progress.resume()
+        path = await asyncio.wait_for(task, 8)
+        assert path.read_bytes() == payload
+        assert progress.tracks["video.mp4"].received == len(payload)
+        resumed_requests = requests[len(original_requests):]
+        assert resumed_requests and any(value not in original_requests for value in resumed_requests)
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        current_download.reset(context)
+        await downloader.close()
+        await runner.cleanup()
 
 
 @pytest.mark.asyncio
