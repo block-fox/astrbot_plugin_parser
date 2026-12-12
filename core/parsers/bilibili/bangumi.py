@@ -2,11 +2,12 @@
 
 from asyncio import Lock, Semaphore, gather, timeout
 from contextlib import suppress
+from re import fullmatch
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
-from aiohttp import ClientTimeout
+from aiohttp import ClientError, ClientTimeout
 from bilibili_api.video import VideoQuality
 
 from ...downloaders import AiohttpDownloader
@@ -367,7 +368,12 @@ class Bangumi:
         async def load():
             async with lock:
                 converted = output.with_name(f"{output.stem}_lc.mp4")
-                path = converted if converted.is_file() else await source.get_path()
+                if converted.is_file():
+                    path = converted
+                else:
+                    if not output.is_file():
+                        await self._check_track_sizes(streams)
+                    path = await source.get_path()
                 if path.stat().st_size > self.max_size:
                     path.unlink(missing_ok=True)
                     raise SizeLimitException
@@ -378,3 +384,21 @@ class Bangumi:
                 return ready
 
         return VideoContent(MediaSource(load), duration=episode.duration, title=episode.title)
+
+    async def _check_track_sizes(self, streams: "VideoStreams") -> None:
+        async def size(url: str) -> int:
+            headers = {**self.parser.headers, "Range": "bytes=0-0", "Accept-Encoding": "identity"}
+            try:
+                async with timeout(5), self.downloader.client.get(url, headers=headers) as response:
+                    if response.status == 206:
+                        matched = fullmatch(r"bytes 0-0/(\d+)", response.headers.get("Content-Range", ""))
+                        if matched:
+                            return int(matched[1])
+            except (ClientError, TimeoutError):
+                pass
+            return 0
+
+        sizes = await gather(size(streams.video[0]), *(size(url) for url in streams.audio[:1]))
+        # The final MP4 is checked again after merging and audio conversion.
+        if sum(sizes) > self.max_size:
+            raise SizeLimitException

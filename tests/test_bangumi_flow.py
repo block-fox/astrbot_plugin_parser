@@ -1,5 +1,6 @@
 """Exercise the numbered episode menu and the on-demand download policies."""
 
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -9,7 +10,7 @@ from bilibili_api.video import VideoCodecs, VideoQuality
 
 from data.plugins.astrbot_plugin_parser import main as parser_main
 from data.plugins.astrbot_plugin_parser.main import ParserPlugin
-from data.plugins.astrbot_plugin_parser.core.exception import DownloadException
+from data.plugins.astrbot_plugin_parser.core.exception import DownloadException, SizeLimitException
 from data.plugins.astrbot_plugin_parser.core.models import MediaSource, VideoContent
 from data.plugins.astrbot_plugin_parser.core.models.bilibili import BangumiEpisode, BangumiSelection
 from data.plugins.astrbot_plugin_parser.core.parsers.bilibili import BilibiliParser
@@ -118,3 +119,27 @@ async def test_bangumi_download_checks_account_and_independent_limits(
         assert result.merge_video_messages
         assert result.media_max_size > config.max_size
         assert variant.call_count == (1 if single else 2)
+
+
+@pytest.mark.asyncio
+async def test_bangumi_checks_combined_track_size_before_downloading(make_parser_config):
+    parser = BilibiliParser(make_parser_config(
+        "bilibili", video_quality="_720P", video_codec_list=["AVC"],
+    ))
+    bangumi = parser.bangumi
+    bangumi.max_size = 100
+    streams = VideoStreams(("video",), ("audio",))
+    track_sizes = {"video": 92, "audio": 9}
+
+    @asynccontextmanager
+    async def get(url, *, headers):
+        assert headers["Range"] == "bytes=0-0"
+        yield SimpleNamespace(
+            status=206, headers={"Content-Range": f"bytes 0-0/{track_sizes[url]}"},
+        )
+
+    bangumi.downloader._client = SimpleNamespace(get=get)
+    with pytest.raises(SizeLimitException):
+        await bangumi._check_track_sizes(streams)
+    track_sizes["video"] = 91
+    await bangumi._check_track_sizes(streams)
