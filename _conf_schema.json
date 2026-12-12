@@ -286,7 +286,7 @@
                     },
                     "merge_video_messages": {
                         "description": "合并 B 站视频与解析结果",
-                        "hint": "在支持视频节点的 OneBot 中合并成一条聊天记录。远程 OneBot 拒绝视频节点时，记录内改用可下载的视频链接。",
+                        "hint": "合并成一条聊天记录。OneBot 拒绝视频节点时，图文合并转发，视频以原生消息发送。",
                         "type": "bool",
                         "default": false
                     },

@@ -472,7 +472,7 @@ async def test_bilibili_sends_preview_while_both_videos_are_loading(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reject_video", [False, True])
-async def test_bilibili_can_merge_entire_result_and_use_links_on_rejection(
+async def test_bilibili_sends_native_videos_when_merged_forward_is_rejected(
     make_parser_config, monkeypatch, tmp_path, reject_video,
 ):
     config = make_parser_config("bilibili")
@@ -499,11 +499,20 @@ async def test_bilibili_can_merge_entire_result_and_use_links_on_rejection(
     event.get_self_id.return_value = "12345"
     event.chain_result.side_effect = lambda chain: chain
     if reject_video:
-        event.send.side_effect = [ActionFailed({"retcode": 100, "message": "Unsupported video node"}), None]
+        event.send.side_effect = [
+            ActionFailed({
+                "retcode": 100,
+                "message": "NERONET_SEGMENT_INVALID: segment video is not supported inside a forward node",
+            }),
+            None,
+            None,
+            None,
+        ]
 
     assert await sender.send_parse_result(event, result)
-    assert event.send.await_count == 1 + int(reject_video)
-    [forward] = event.send.await_args.args[0]
+    sent = [call.args[0] for call in event.send.await_args_list]
+    assert len(sent) == (4 if reject_video else 1)
+    [forward] = sent[1 if reject_video else 0]
     payload = await forward.to_dict()
     nodes = [node["data"]["content"][0] for node in payload["messages"]]
     assert nodes[0]["data"]["text"].startswith(result.url + "\n\n")
@@ -511,10 +520,14 @@ async def test_bilibili_can_merge_entire_result_and_use_links_on_rejection(
     assert "7 人在看" in nodes[0]["data"]["text"]
     assert "IP属地：福建" in nodes[0]["data"]["text"]
     assert [node["type"] for node in nodes] == (
-        ["text"] * 5 if reject_video else ["text", "text", "video", "text", "video"]
+        ["text"] * 3 if reject_video else ["text", "text", "video", "text", "video"]
     )
     if reject_video:
-        assert nodes[2]["data"]["text"].startswith("临时视频链接 https://media.example/")
+        assert [node["data"]["text"] for node in nodes[1:]] == ["高清：", "低清："]
+        assert all("media.example" not in node["data"]["text"] for node in nodes)
+        [high], [low] = sent[2:]
+        assert isinstance(high, Video) and high.file.startswith("https://media.example/")
+        assert isinstance(low, Video) and low.file.startswith("https://media.example/")
     else:
         assert nodes[2]["data"]["file"].startswith("https://media.example/")
 

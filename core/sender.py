@@ -396,11 +396,16 @@ class MessageSender:
                     forwarded = await self._send_bilibili_forward(event, result, chains, video_chains)
                     if forwarded is not False:
                         return bool(forwarded)
-                    # An explicit adapter rejection permits a retry with plain video messages.
+                    standalone = []
+                    for chain in video_chains:
+                        if any(isinstance(segment, Video) for segment in chain):
+                            standalone.append(chain)
+                        else:
+                            chains.append(chain)
                     all_sent = await self._send_chains(event, self._merge_chains_if_needed(
                         event, chains, True, node_name=result.platform.display_name,
                     ))
-                    return await self._send_chains(event, video_chains) and all_sent
+                    return await self._send_chains(event, standalone) and all_sent
             preview_chains = self._merge_chains_if_needed(
                 event, chains, True, node_name=result.platform.display_name
             )
@@ -451,33 +456,15 @@ class MessageSender:
             logger.debug("Bilibili merged video delivery took %.2fs", monotonic() - started)
             return True
         except ActionFailed as exc:
-            logger.info("Bilibili merged video rejected by OneBot: %s", exc)
+            logger.info(
+                "OneBot rejected direct Bilibili forward (retcode %s)",
+                exc.result.get("retcode"),
+            )
+            return False
         except Exception:
             # A timeout or lost response may occur after a successful send.
             logger.exception("Bilibili merged video delivery could not be confirmed")
             return None
-
-        links = []
-        converted = False
-        for chain in videos:
-            [segment] = chain
-            if isinstance(segment, Video):
-                if not segment.file.startswith(("http://", "https://")):
-                    return False
-                converted = True
-                links.append([Plain(f"临时视频链接 {segment.file}")])
-            else:
-                links.append(chain)
-        if not converted:
-            return False
-        try:
-            await event.send(forward(preview + links))
-        except ActionFailed:
-            return False
-        except Exception:
-            logger.exception("Bilibili merged link delivery could not be confirmed")
-            return None
-        return True
 
     async def _send_chains(
         self, event: AstrMessageEvent, chains: list[list[BaseMessageComponent]]
