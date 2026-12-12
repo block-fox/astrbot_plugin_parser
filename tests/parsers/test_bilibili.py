@@ -183,7 +183,7 @@ async def test_bv_url_selects_requested_part(
     extract.assert_not_awaited()
     fetch_video.assert_not_awaited()
     downloader.download_av_and_merge.assert_not_awaited()
-    assert result.url == f"https://bilibili.com/{bvid}?p=2"
+    assert result.url == f"https://www.bilibili.com/video/{bvid}?p=2"
     assert result.title and "Part two" in result.title
     assert result.timestamp == 1700000001
     (video,) = result.video_contents

@@ -5,6 +5,7 @@ from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from aiocqhttp.exceptions import ActionFailed
 
 from astrbot.api.event import MessageChain
 from astrbot.core.message.components import Image, Nodes, Plain, Video
@@ -15,6 +16,7 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
 from data.plugins.astrbot_plugin_parser.core import sender as sender_module
 from data.plugins.astrbot_plugin_parser.core.exception import ParseException
 from data.plugins.astrbot_plugin_parser.core.models import (
+    Author,
     ImageContent,
     MediaSource,
     ParseResult,
@@ -23,6 +25,7 @@ from data.plugins.astrbot_plugin_parser.core.models import (
     TextContent,
     VideoContent,
 )
+from data.plugins.astrbot_plugin_parser.core.models.bilibili import BilibiliComment, BilibiliDetails
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
 
 
@@ -465,6 +468,55 @@ async def test_bilibili_sends_preview_while_both_videos_are_loading(
     assert preview.nodes[1].content[0].text == "视频标题\n\n视频简介"
     assert high_label.text == "高清版视频（4K）：" and high.file.endswith("/high.mp4")
     assert low_label.text == "低清版视频（1080P）：" and low.file.endswith("/low.mp4")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject_video", [False, True])
+async def test_bilibili_can_merge_entire_result_and_use_links_on_rejection(
+    make_parser_config, monkeypatch, tmp_path, reject_video,
+):
+    config = make_parser_config("bilibili")
+    config.send.onebot_media_base_url = "https://media.example"
+    sender = sender_module.MessageSender(config, ParserService(config))
+    monkeypatch.setattr(sender_module, "transcode_video_audio_to_lc", AsyncMock(side_effect=lambda path: path))
+
+    def group(quality):
+        path = tmp_path / f"{quality}.mp4"
+        path.write_bytes(b"video")
+        return SendGroup([VideoContent(MediaSource.from_path(path))], label=quality)
+
+    result = ParseResult(
+        Platform("bilibili", "B站"), title="标题", author=Author("投稿者", description="作者简介"),
+        url="https://www.bilibili.com/video/BV1BxCcz4EXR",
+        bilibili=BilibiliDetails(
+            "BV1BxCcz4EXR", 123, 50, 4, 10, 3, 2, 1, 3, online="7",
+            comments=[BilibiliComment("评论者", "回复正文", level=6, location="IP属地：福建")],
+        ),
+        send_groups=[SendGroup(copy_card_text=True), group("高清"), group("低清")],
+        merge_video_messages=True,
+    )
+    event = Mock(spec=AiocqhttpMessageEvent)
+    event.get_self_id.return_value = "12345"
+    event.chain_result.side_effect = lambda chain: chain
+    if reject_video:
+        event.send.side_effect = [ActionFailed({"retcode": 100, "message": "Unsupported video node"}), None]
+
+    assert await sender.send_parse_result(event, result)
+    assert event.send.await_count == 1 + int(reject_video)
+    [forward] = event.send.await_args.args[0]
+    payload = await forward.to_dict()
+    nodes = [node["data"]["content"][0] for node in payload["messages"]]
+    assert nodes[0]["data"]["text"].startswith(result.url + "\n\n")
+    assert "作者简介" in nodes[0]["data"]["text"]
+    assert "7 人在看" in nodes[0]["data"]["text"]
+    assert "IP属地：福建" in nodes[0]["data"]["text"]
+    assert [node["type"] for node in nodes] == (
+        ["text"] * 5 if reject_video else ["text", "text", "video", "text", "video"]
+    )
+    if reject_video:
+        assert nodes[2]["data"]["text"].startswith("临时视频链接 https://media.example/")
+    else:
+        assert nodes[2]["data"]["file"].startswith("https://media.example/")
 
 
 @pytest.mark.asyncio

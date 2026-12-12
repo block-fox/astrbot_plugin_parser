@@ -18,6 +18,7 @@ from astrbot.api import logger
 
 from ..config import PluginConfig
 from ..models import GraphicsContent, MediaSource, ParseResult, VideoContent
+from .bilibili_card import render_bilibili_card
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -281,6 +282,8 @@ class Renderer:
         result: ParseResult,
         not_repost: bool = True,
     ) -> PILImage:
+        if result.bilibili:
+            return await render_bilibili_card(result, result.bilibili, self.cfg, self._load_media)
         card_width = self.DEFAULT_CARD_WIDTH
         content_width = card_width - 2 * self.PADDING
         sections = await self._calculate_sections(result, content_width)

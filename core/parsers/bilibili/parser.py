@@ -41,6 +41,7 @@ from .api import BilibiliApiClient
 from .common import VIDEO_BASE_URL, WEB_BASE_URL
 from .dynamic import DynamicData, DynamicInfo
 from .login import BilibiliLogin
+from .presentation import fetch_presentation
 from .video import AIConclusion, PageInfo, VideoInfo
 
 BLOCKED_PCDN_DOMAINS = (
@@ -333,9 +334,11 @@ class BilibiliParser(BaseParser):
 
         video = await self._get_video(bvid=bvid, avid=avid)
         # 转换为 msgspec struct
-        video_info = convert(await video.get_info(), VideoInfo)
+        raw_video = await video.get_info()
+        video_info = convert(raw_video, VideoInfo)
         # 获取简介
-        text = f"简介: {video_info.desc}" if video_info.desc else ""
+        description = video_info.desc.strip()
+        text = f"简介 {description}" if description and description != "-" else ""
         # up
         author = Author(
             video_info.owner.name,
@@ -356,10 +359,12 @@ class BilibiliParser(BaseParser):
             if page_info.cover
             else None
         )
-        ai_summary, variants = await gather(
+        ai_summary, variants, (details, signature) = await gather(
             self._video_summary(video, page_info.index),
             self._video_variants(video, video_info.bvid, page_info, cover),
+            fetch_presentation(video, video_info, raw_video, page_info.index, self.downloader),
         )
+        author.description = signature
 
         # Fetch signed playback URLs when the media is requested.
         async def download_video():
@@ -454,6 +459,8 @@ class BilibiliParser(BaseParser):
                 ),
             ],
             extra={"info": ai_summary} if ai_summary else {},
+            bilibili=details,
+            merge_video_messages=bool(getattr(self.mycfg, "merge_video_messages", False)),
         )
 
     @staticmethod

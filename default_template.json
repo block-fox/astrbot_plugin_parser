@@ -10,6 +10,7 @@
       "HEV"
     ],
     "video_quality": "_720P",
+    "merge_video_messages": false,
     "block_pcdn": false
   },
   {

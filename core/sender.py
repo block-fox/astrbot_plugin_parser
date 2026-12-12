@@ -5,8 +5,10 @@ from asyncio import create_task, gather
 from contextlib import aclosing
 from itertools import groupby
 from pathlib import Path
+from time import monotonic
 
 import botpy.message
+from aiocqhttp.exceptions import ActionFailed
 from botpy.http import Route
 
 from astrbot.api import logger
@@ -343,6 +345,14 @@ class MessageSender:
 
     def _copyable_card_text(self, result: ParseResult) -> str:
         author = result.author.name if result.author else ""
+        if details := result.bilibili:
+            metadata, actions, tags, comments = details.text_sections(result.timestamp, self.cfg.timezone)
+            author_section = "\n".join(filter(None, (author, result.author.description if result.author else "")))
+            summary = f"AI 总结\n{result.extra_info}" if result.extra_info else ""
+            return "\n\n".join(filter(None, (
+                result.url, result.title, author_section, metadata, actions,
+                result.text, tags, summary, comments,
+            )))
         timestamp = result.formatted_datetime()
         byline = " · ".join(filter(None, (author, timestamp)))
         return "\n\n".join(
@@ -357,14 +367,19 @@ class MessageSender:
         media_base_url: str,
     ) -> bool:
         preview, *videos = groups
-        video_tasks = [
-            create_task(
-                self._build_segments(
-                    result, group.contents, render_card=False, media_base_url=media_base_url
-                )
+        started = monotonic()
+
+        async def prepare(group: SendGroup) -> list[list[BaseMessageComponent]]:
+            segments = await self._build_segments(
+                result, group.contents, render_card=False, media_base_url=media_base_url,
             )
-            for group in videos
-        ]
+            logger.debug(
+                "Bilibili video preparation took %.2fs (%s)",
+                monotonic() - started, group.label or "video",
+            )
+            return self._video_chains(group, segments)
+
+        video_tasks = [create_task(prepare(group)) for group in videos]
         try:
             preview_segments = await self._build_segments(
                 result,
@@ -375,19 +390,32 @@ class MessageSender:
             chains = [[segment] for segment in preview_segments]
             if copyable_text := self._copyable_card_text(result):
                 chains.append([Plain(copyable_text)])
+            if result.merge_video_messages and isinstance(event, AiocqhttpMessageEvent):
+                video_chains = [chain for batch in await gather(*video_tasks) for chain in batch]
+                if video_chains:
+                    forwarded = await self._send_bilibili_forward(event, result, chains, video_chains)
+                    if forwarded is not False:
+                        return bool(forwarded)
+                    # An explicit adapter rejection permits a retry with plain video messages.
+                    all_sent = await self._send_chains(event, self._merge_chains_if_needed(
+                        event, chains, True, node_name=result.platform.display_name,
+                    ))
+                    return await self._send_chains(event, video_chains) and all_sent
             preview_chains = self._merge_chains_if_needed(
                 event, chains, True, node_name=result.platform.display_name
             )
             all_sent = await self._send_chains(event, preview_chains)
 
             for group, task in zip(videos, video_tasks, strict=True):
-                segments = await task
-                if not segments:
+                chains = await task
+                if not chains:
                     continue
-                chains = [[segment] for segment in segments]
-                if group.label:
-                    chains.insert(0, [Plain(group.label + "：")])
+                prepared = monotonic()
                 sent = await self._send_chains(event, chains)
+                logger.debug(
+                    "Bilibili video delivery took %.2fs (%s)",
+                    monotonic() - prepared, group.label or "video",
+                )
                 all_sent = all_sent and sent
             return all_sent
         finally:
@@ -395,6 +423,61 @@ class MessageSender:
                 if not task.done():
                     task.cancel()
             await gather(*video_tasks, return_exceptions=True)
+
+    @staticmethod
+    def _video_chains(group: SendGroup, segments: list[BaseMessageComponent]):
+        chains = [[segment] for segment in segments]
+        if chains and group.label:
+            chains.insert(0, [Plain(group.label + "：")])
+        return chains
+
+    async def _send_bilibili_forward(
+        self,
+        event: AiocqhttpMessageEvent,
+        result: ParseResult,
+        preview: list[list[BaseMessageComponent]],
+        videos: list[list[BaseMessageComponent]],
+    ) -> bool | None:
+        def forward(chains):
+            [message] = self._merge_chains_if_needed(
+                event, chains, True, node_name=result.platform.display_name,
+            )
+            return event.chain_result(message)
+
+        # Video nodes contain only video, keeping each quality label in its own node.
+        started = monotonic()
+        try:
+            await event.send(forward(preview + videos))
+            logger.debug("Bilibili merged video delivery took %.2fs", monotonic() - started)
+            return True
+        except ActionFailed as exc:
+            logger.info("Bilibili merged video rejected by OneBot: %s", exc)
+        except Exception:
+            # A timeout or lost response may occur after a successful send.
+            logger.exception("Bilibili merged video delivery could not be confirmed")
+            return None
+
+        links = []
+        converted = False
+        for chain in videos:
+            [segment] = chain
+            if isinstance(segment, Video):
+                if not segment.file.startswith(("http://", "https://")):
+                    return False
+                converted = True
+                links.append([Plain(f"临时视频链接 {segment.file}")])
+            else:
+                links.append(chain)
+        if not converted:
+            return False
+        try:
+            await event.send(forward(preview + links))
+        except ActionFailed:
+            return False
+        except Exception:
+            logger.exception("Bilibili merged link delivery could not be confirmed")
+            return None
+        return True
 
     async def _send_chains(
         self, event: AstrMessageEvent, chains: list[list[BaseMessageComponent]]

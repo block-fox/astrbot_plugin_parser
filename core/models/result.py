@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, TypedDict
 
+from .bilibili import BilibiliDetails
 from .content import (
     AudioContent,
     Content,
@@ -98,6 +99,8 @@ class ParseResult:
     """转发的内容"""
     render_image: Path | None = None
     """渲染图片"""
+    bilibili: BilibiliDetails | None = None
+    merge_video_messages: bool = False
 
     def iter_media_sources(self) -> Iterator[MediaSource]:
         """Yield sources from the post, its attachments, and any repost."""
@@ -208,3 +211,5 @@ class ParseResultKwargs(TypedDict, total=False):
     author: Author | None
     extra: dict[str, Any]
     repost: ParseResult | None
+    bilibili: BilibiliDetails | None
+    merge_video_messages: bool

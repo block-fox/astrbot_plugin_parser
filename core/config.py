@@ -120,6 +120,7 @@ class ParserItem(ConfigNode):
     video_codec_list: list | None
     video_quality: str | None
     video_low_quality: str | None
+    merge_video_messages: bool | None
     video_codec: str | None
     video_format: str | None
     block_pcdn: bool | None

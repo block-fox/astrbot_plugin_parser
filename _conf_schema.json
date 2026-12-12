@@ -284,6 +284,12 @@
                         "labels": ["关闭", "360P 流畅", "480P 标清", "720P 高清", "1080P 全高清"],
                         "default": "OFF"
                     },
+                    "merge_video_messages": {
+                        "description": "合并 B 站视频与解析结果",
+                        "hint": "在支持视频节点的 OneBot 中合并成一条聊天记录。远程 OneBot 拒绝视频节点时，记录内改用可下载的视频链接。",
+                        "type": "bool",
+                        "default": false
+                    },
                     "block_pcdn": {
                         "description": "屏蔽 P/MCDN",
                         "hint": "剔除B站返回的PCDN、MCDN节点链接，提升下载速度",
