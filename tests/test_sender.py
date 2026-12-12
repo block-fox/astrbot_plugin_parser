@@ -477,8 +477,14 @@ async def test_bilibili_sends_native_videos_when_merged_forward_is_rejected(
 ):
     config = make_parser_config("bilibili")
     config.send.onebot_media_base_url = "https://media.example"
+    config.send.render_card = True
     sender = sender_module.MessageSender(config, ParserService(config))
+    card = tmp_path / "card.png"
+    card.write_bytes(b"card")
+    monkeypatch.setattr(sender.renderer, "render_card", AsyncMock(return_value=card))
     monkeypatch.setattr(sender_module, "transcode_video_audio_to_lc", AsyncMock(side_effect=lambda path: path))
+    register = AsyncMock(side_effect=["high-token", "low-token", "high-retry", "low-retry"])
+    monkeypatch.setattr(sender_module.file_token_service, "register_file", register)
 
     def group(quality):
         path = tmp_path / f"{quality}.mp4"
@@ -495,41 +501,64 @@ async def test_bilibili_sends_native_videos_when_merged_forward_is_rejected(
         send_groups=[SendGroup(copy_card_text=True), group("高清"), group("低清")],
         merge_video_messages=True,
     )
+    bot = Mock(send_group_msg=AsyncMock(), call_action=AsyncMock())
     event = Mock(spec=AiocqhttpMessageEvent)
     event.get_self_id.return_value = "12345"
-    event.chain_result.side_effect = lambda chain: chain
+    event.chain_result.side_effect = MessageChain
+
+    async def send(message):
+        if not bot.mock_calls:
+            register.assert_not_awaited()
+        await AiocqhttpMessageEvent.send_message(
+            bot, message, is_group=True, session_id="67890"
+        )
+
+    event.send.side_effect = send
     if reject_video:
-        event.send.side_effect = [
+        bot.call_action.side_effect = [
             ActionFailed({
-                "retcode": 100,
+                "retcode": 1400,
                 "message": "NERONET_SEGMENT_INVALID: segment video is not supported inside a forward node",
             }),
-            None,
-            None,
             None,
         ]
 
     assert await sender.send_parse_result(event, result)
-    sent = [call.args[0] for call in event.send.await_args_list]
-    assert len(sent) == (4 if reject_video else 1)
-    [forward] = sent[1 if reject_video else 0]
-    payload = await forward.to_dict()
+    assert event.send.await_count == (4 if reject_video else 1)
+    first_call = bot.call_action.await_args_list[0]
+    assert first_call.args == ("send_group_forward_msg",)
+    assert first_call.kwargs["group_id"] == "67890"
+    payload = first_call.kwargs
     nodes = [node["data"]["content"][0] for node in payload["messages"]]
-    assert nodes[0]["data"]["text"].startswith(result.url + "\n\n")
-    assert "作者简介" in nodes[0]["data"]["text"]
-    assert "7 人在看" in nodes[0]["data"]["text"]
-    assert "IP属地：福建" in nodes[0]["data"]["text"]
-    assert [node["type"] for node in nodes] == (
-        ["text"] * 3 if reject_video else ["text", "text", "video", "text", "video"]
+    assert [node["type"] for node in nodes] == [
+        "image", "text", "text", "video", "text", "video",
+    ]
+    text = nodes[1]["data"]["text"]
+    assert text.startswith(result.url + "\n\n")
+    assert "作者简介" in text
+    assert "7 人在看" in text
+    assert "IP属地：福建" in text
+    for label, node, token in (("高清", 3, "high-token"), ("低清", 5, "low-token")):
+        assert nodes[node - 1]["data"]["text"] == f"{label}："
+        assert payload["messages"][node]["data"]["content"] == [{
+            "type": "video", "data": {"file": f"https://media.example/api/file/{token}"},
+        }]
+    assert all(
+        "media.example" not in node["data"]["text"] for node in nodes
+        if node["type"] == "text"
     )
     if reject_video:
-        assert [node["data"]["text"] for node in nodes[1:]] == ["高清：", "低清："]
-        assert all("media.example" not in node["data"]["text"] for node in nodes)
-        [high], [low] = sent[2:]
-        assert isinstance(high, Video) and high.file.startswith("https://media.example/")
-        assert isinstance(low, Video) and low.file.startswith("https://media.example/")
+        fallback = bot.call_action.await_args_list[1].kwargs["messages"]
+        assert [node["data"]["content"][0]["type"] for node in fallback] == [
+            "image", "text", "text", "text",
+        ]
+        assert [
+            call.kwargs["message"][0]["data"]["file"]
+            for call in bot.send_group_msg.await_args_list
+        ] == ["https://media.example/api/file/high-retry", "https://media.example/api/file/low-retry"]
     else:
-        assert nodes[2]["data"]["file"].startswith("https://media.example/")
+        bot.call_action.assert_awaited_once()
+        bot.send_group_msg.assert_not_awaited()
 
 
 @pytest.mark.asyncio

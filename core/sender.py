@@ -5,11 +5,13 @@ from asyncio import create_task, gather
 from contextlib import aclosing
 from itertools import groupby
 from pathlib import Path
+from re import sub
 from time import monotonic
 
 import botpy.message
 from aiocqhttp.exceptions import ActionFailed
 from botpy.http import Route
+from pydantic.v1 import PrivateAttr
 
 from astrbot.api import logger
 from astrbot.core import file_token_service
@@ -53,6 +55,43 @@ from .models import (
 from .service import ParserService
 from .utils.selection import SearchSelectionManager
 from .utils.transcode import transcode_video_audio_to_lc
+
+
+async def _file_source(path: Path, media_base_url: str) -> str:
+    if not media_base_url:
+        return path.resolve().as_uri()
+    # Leave the token usable for range requests and download retries.
+    token = await file_token_service.register_file(str(path), single_use=False)
+    return f"{media_base_url}/api/file/{token}"
+
+
+class _RemoteOneBotVideo(Video):
+    _media_base_url: str = PrivateAttr()
+
+    def __init__(self, path: Path, media_base_url: str):
+        path = path.resolve()
+        super().__init__(file=path.as_uri(), path=str(path))
+        self._media_base_url = media_base_url
+
+    async def to_dict(self) -> dict:
+        # A quality variant can finish well before the rest of the forward.
+        # Issue its download token when AstrBot serializes the outgoing action.
+        source = await _file_source(Path(self.path or self.file), self._media_base_url)
+        return await Video.fromURL(source).to_dict()
+
+
+class _VideoForwardNode(Node):
+    async def to_dict(self) -> dict:
+        # AstrBot's generic Node calls the legacy synchronous video serializer.
+        (video,) = self.content
+        return {
+            "type": "node",
+            "data": {
+                "user_id": str(self.uin),
+                "nickname": self.name,
+                "content": [await video.to_dict()],
+            },
+        }
 
 
 class MessageSender:
@@ -155,16 +194,6 @@ class MessageSender:
             logger.warning("Failed to recall parser search candidates: %s", exc)
 
     @staticmethod
-    async def _file_source(path: Path, media_base_url: str) -> str:
-        if media_base_url:
-            # Leave the token usable for range requests and download retries.
-            token = await file_token_service.register_file(str(path), single_use=False)
-            return f"{media_base_url}/api/file/{token}"
-        if not path.is_absolute():
-            path = path.resolve()
-        return path.as_uri()
-
-    @staticmethod
     def _image_from_path(path: Path) -> Image:
         return Image.fromFileSystem(str(path))
 
@@ -257,14 +286,13 @@ class MessageSender:
                     case VideoContent() | DynamicContent():
                         path = await transcode_video_audio_to_lc(path)
                         if media_base_url:
-                            source = await self._file_source(path, media_base_url)
-                            segs.append(Video.fromURL(source))
+                            segs.append(_RemoteOneBotVideo(path, media_base_url))
                         else:
                             segs.append(Video.fromFileSystem(str(path)))
                     case AudioContent() if not self.cfg.send.audio_to_file:
                         segs.append(self._record_from_path(path))
                     case AudioContent() | FileContent():
-                        source = await self._file_source(path, media_base_url)
+                        source = await _file_source(path, media_base_url)
                         segs.append(File(name=path.name, file=source))
             except Exception:
                 logger.exception("Failed to prepare parser media segment for %s", path)
@@ -443,22 +471,27 @@ class MessageSender:
         preview: list[list[BaseMessageComponent]],
         videos: list[list[BaseMessageComponent]],
     ) -> bool | None:
-        def forward(chains):
-            [message] = self._merge_chains_if_needed(
-                event, chains, True, node_name=result.platform.display_name,
-            )
-            return event.chain_result(message)
-
         # Video nodes contain only video, keeping each quality label in its own node.
+        nodes: list[Node] = []
+        self_id = event.get_self_id()
+        for chain in preview + videos:
+            node_type = _VideoForwardNode if isinstance(chain[0], Video) else Node
+            nodes.append(
+                node_type(uin=self_id, name=result.platform.display_name, content=chain)
+            )
         started = monotonic()
         try:
-            await event.send(forward(preview + videos))
+            await event.send(event.chain_result([Nodes(nodes)]))
             logger.debug("Bilibili merged video delivery took %.2fs", monotonic() - started)
             return True
         except ActionFailed as exc:
+            detail = str(exc.result.get("message") or exc.result.get("wording") or "")
+            detail = sub(r"(?:https?|file|base64)://\S+", "<media source>", detail)
             logger.info(
-                "OneBot rejected direct Bilibili forward (retcode %s)",
+                "OneBot rejected Bilibili forward after %.2fs (retcode %s): %s",
+                monotonic() - started,
                 exc.result.get("retcode"),
+                detail[:300],
             )
             return False
         except Exception:
@@ -547,7 +580,7 @@ class MessageSender:
                 chains,
                 forward,
                 node_name=result.platform.display_name,
-                # Some remote OneBot clients, including SnowLuma, reject video nodes.
+                # Some remote OneBot clients reject video nodes.
                 send_video_separately=bool(media_base_url),
             )
             sent = await self._send_chains(event, chains)
