@@ -50,7 +50,10 @@ def make_parser_config(tmp_path: Path) -> Callable[..., PluginConfig]:
                 recall_results=True,
             ),
             send=SimpleNamespace(
-                render_card=False, forward_threshold=4, onebot_media_base_url=""
+                render_card=False,
+                forward_threshold=4,
+                always_forward=False,
+                onebot_media_base_url="",
             ),
             parser=SimpleNamespace(**{name: SimpleNamespace(**settings)}),
         )

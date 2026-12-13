@@ -314,6 +314,18 @@ url = "https://www.v2ex.com/t/1246997"
 desc = "虎扑 LPL 公开赛后主帖。"
 url = "https://bbs.hupu.com/644506852.html"
 
+[taptap.moment]
+desc = "TapTap 动态图文链接。"
+url = "https://www.taptap.cn/moment/538720011313743927"
+
+[taptap.explore]
+desc = "TapTap 探索区视频帖。"
+url = "https://www.taptap.cn/explore/314449397112898515"
+
+[linuxdo.topic]
+desc = "Linux DO 主题链接。"
+url = "https://linux.do/t/topic/3281768"
+
 [hupu.mobile]
 desc = "虎扑 NBA 公开主帖的移动端链接。"
 url = "https://m.hupu.com/bbs/37927471.html"

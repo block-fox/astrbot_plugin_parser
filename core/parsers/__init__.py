@@ -13,6 +13,7 @@ from .gitlab import GitLabParser
 from .hupu import HupuParser
 from .instagram import InstagramParser
 from .kuaishou import KuaiShouParser
+from .linuxdo import LinuxDoParser
 from .metube import MetubeParser
 from .miyoushe import MiyousheParser
 from .nga import NGAParser
@@ -21,6 +22,7 @@ from .qqchannel import QQChannelParser
 from .qzone import QZoneParser
 from .shipinhao import ShipinhaoParser
 from .steam import SteamParser
+from .taptap import TapTapParser
 from .tieba import TiebaParser
 from .tiktok import TikTokParser
 from .toutiao import ToutiaoParser
@@ -70,4 +72,6 @@ __all__ = [
     "CSDNParser",
     "GiteeParser",
     "GitLabParser",
+    "LinuxDoParser",
+    "TapTapParser",
 ]

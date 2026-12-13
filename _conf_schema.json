@@ -161,6 +161,12 @@
                 "type": "bool",
                 "default": true
             },
+            "always_forward": {
+                "description": "全部解析结果合并转发",
+                "hint": "在 OneBot 上将各平台的解析结果发为一条聊天记录。视频和文件使用独立节点，具体支持情况取决于 OneBot 客户端。",
+                "type": "bool",
+                "default": false
+            },
             "forward_threshold": {
                 "description": "转发阈值",
                 "hint": "在 aiocqhttp 平台上，连续使用默认转发策略的发送组达到此消息数时合并转发",
@@ -642,6 +648,42 @@
             },
             "steam": {
                 "name": "Steam",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "linuxdo": {
+                "name": "Linux DO",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "需要登录时，填写自己的 Linux DO 会话 Cookie。",
+                        "type": "text",
+                        "default": ""
+                    }
+                }
+            },
+            "taptap": {
+                "name": "TapTap",
                 "items": {
                     "enable": {
                         "description": "启用",

@@ -416,6 +416,79 @@ async def test_remote_onebot_video_uses_a_standalone_group_message(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rejection", [None, "unsupported", "timeout"])
+async def test_all_platform_forward_preserves_order_and_isolates_video(
+    make_parser_config, monkeypatch, tmp_path, rejection
+):
+    config = make_parser_config("douyin")
+    config.send.always_forward = True
+    config.send.onebot_media_base_url = "https://astrbot.example"
+    sender = sender_module.MessageSender(config, ParserService(config))
+    image_path = tmp_path / "image.jpg"
+    video_path = tmp_path / "video.mp4"
+    image_path.write_bytes(b"image")
+    video_path.write_bytes(b"video")
+    monkeypatch.setattr(
+        sender_module, "transcode_video_audio_to_lc", AsyncMock(return_value=video_path)
+    )
+    monkeypatch.setattr(
+        sender_module.file_token_service, "register_file", AsyncMock(return_value="token")
+    )
+
+    result = ParseResult(
+        Platform("douyin", "抖音"),
+        send_groups=[
+            SendGroup(contents=[ImageContent(MediaSource.from_path(image_path))]),
+            SendGroup(
+                contents=[
+                    TextContent("原视频"),
+                    VideoContent(MediaSource.from_path(video_path)),
+                    TextContent("视频说明"),
+                ],
+                forward=False,
+            ),
+        ],
+    )
+    bot = Mock(send_group_msg=AsyncMock(), call_action=AsyncMock())
+    if rejection == "unsupported":
+        bot.call_action.side_effect = [
+            ActionFailed({"status": "failed", "retcode": 1400, "message": "bad video"}),
+            None,
+        ]
+    elif rejection == "timeout":
+        bot.call_action.side_effect = TimeoutError()
+
+    event = Mock(spec=AiocqhttpMessageEvent)
+    event.get_self_id.return_value = "12345"
+    event.chain_result.side_effect = MessageChain
+
+    async def send(message):
+        await AiocqhttpMessageEvent.send_message(
+            bot, message, is_group=True, session_id="67890"
+        )
+
+    event.send.side_effect = send
+    assert await sender.send_parse_result(event, result) is (rejection != "timeout")
+    first = bot.call_action.await_args_list[0]
+    assert first.args == ("send_group_forward_msg",)
+    nodes = [node["data"]["content"] for node in first.kwargs["messages"]]
+    assert [[item["type"] for item in node] for node in nodes] == [
+        ["image"], ["text"], ["video"], ["text"]
+    ]
+    [video] = nodes[2]
+    assert video["data"]["file"] == "https://astrbot.example/api/file/token"
+    if rejection == "unsupported":
+        fallback = bot.call_action.await_args_list[1].kwargs["messages"]
+        assert [[part["type"] for part in node["data"]["content"]] for node in fallback] == [
+            ["image"], ["text", "text"]
+        ]
+        bot.send_group_msg.assert_awaited_once_with(group_id=67890, message=[video])
+    else:
+        assert bot.call_action.await_count == 1
+        bot.send_group_msg.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_bilibili_sends_preview_while_both_videos_are_loading(
     make_parser_config, monkeypatch, tmp_path
 ):

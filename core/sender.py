@@ -293,8 +293,11 @@ class MessageSender:
                     case AudioContent() if not self.cfg.send.audio_to_file:
                         segs.append(self._record_from_path(path))
                     case AudioContent() | FileContent():
-                        source = await _file_source(path, media_base_url)
-                        segs.append(File(name=path.name, file=source))
+                        url = (
+                            await _file_source(path, media_base_url)
+                            if media_base_url else ""
+                        )
+                        segs.append(File(name=path.name, file=str(path), url=url))
             except Exception:
                 logger.exception("Failed to prepare parser media segment for %s", path)
                 if self.cfg.send.show_download_fail_tip:
@@ -434,22 +437,14 @@ class MessageSender:
                     ])
                 else:
                     chains.append([text])
-            if result.merge_video_messages and isinstance(event, AiocqhttpMessageEvent):
+            if isinstance(event, AiocqhttpMessageEvent) and (
+                result.merge_video_messages or self.cfg.send.always_forward
+            ):
                 video_chains = [chain for batch in await gather(*video_tasks) for chain in batch]
                 if video_chains:
-                    forwarded = await self._send_bilibili_forward(event, result, chains, video_chains)
-                    if forwarded is not False:
-                        return bool(forwarded)
-                    standalone = []
-                    for chain in video_chains:
-                        if any(isinstance(segment, Video) for segment in chain):
-                            standalone.append(chain)
-                        else:
-                            chains.append(chain)
-                    all_sent = await self._send_chains(event, self._merge_chains_if_needed(
-                        event, chains, True, node_name=result.platform.display_name,
-                    ))
-                    return await self._send_chains(event, standalone) and all_sent
+                    return await self._send_merged_result(
+                        event, result, chains + video_chains
+                    )
             preview_chains = self._merge_chains_if_needed(
                 event, chains, True, node_name=result.platform.display_name
             )
@@ -480,31 +475,54 @@ class MessageSender:
             chains.insert(0, [Plain(group.label + "：")])
         return chains
 
-    async def _send_bilibili_forward(
+    async def _send_onebot_forward(
         self,
         event: AiocqhttpMessageEvent,
         result: ParseResult,
-        preview: list[list[BaseMessageComponent]],
-        videos: list[list[BaseMessageComponent]],
+        chains: list[list[BaseMessageComponent]],
     ) -> bool | None:
-        # Video nodes contain only video, keeping each quality label in its own node.
+        # SnowLuma requires standalone video nodes. Keep accompanying text separate.
         nodes: list[Node] = []
         self_id = event.get_self_id()
-        for chain in preview + videos:
-            node_type = _VideoForwardNode if isinstance(chain[0], Video) else Node
-            nodes.append(
-                node_type(uin=self_id, name=result.platform.display_name, content=chain)
-            )
+        for chain in chains:
+            for isolated, segments in groupby(
+                chain, key=lambda segment: isinstance(segment, (Video, File))
+            ):
+                if isolated:
+                    for segment in segments:
+                        node_type = (
+                            _VideoForwardNode if isinstance(segment, Video) else Node
+                        )
+                        nodes.append(
+                            node_type(
+                                uin=self_id,
+                                name=result.platform.display_name,
+                                content=[segment],
+                            )
+                        )
+                else:
+                    nodes.append(
+                        Node(
+                            uin=self_id,
+                            name=result.platform.display_name,
+                            content=list(segments),
+                        )
+                    )
         started = monotonic()
         try:
             await event.send(event.chain_result([Nodes(nodes)]))
-            logger.debug("Bilibili merged video delivery took %.2fs", monotonic() - started)
+            logger.debug(
+                "%s merged delivery took %.2fs",
+                result.platform.name,
+                monotonic() - started,
+            )
             return True
         except ActionFailed as exc:
             detail = str(exc.result.get("message") or exc.result.get("wording") or "")
             detail = sub(r"(?:https?|file|base64)://\S+", "<media source>", detail)
             logger.info(
-                "OneBot rejected Bilibili forward after %.2fs (retcode %s): %s",
+                "OneBot rejected %s forward after %.2fs (retcode %s): %s",
+                result.platform.name,
                 monotonic() - started,
                 exc.result.get("retcode"),
                 detail[:300],
@@ -512,8 +530,45 @@ class MessageSender:
             return False
         except Exception:
             # A timeout or lost response may occur after a successful send.
-            logger.exception("Bilibili merged video delivery could not be confirmed")
+            logger.exception(
+                "%s merged delivery could not be confirmed", result.platform.name
+            )
             return None
+
+    async def _send_merged_result(
+        self,
+        event: AiocqhttpMessageEvent,
+        result: ParseResult,
+        chains: list[list[BaseMessageComponent]],
+    ) -> bool:
+        forwarded = await self._send_onebot_forward(event, result, chains)
+        if forwarded is not False:
+            return bool(forwarded)
+
+        # Retry only after an explicit rejection. Keep the preview in a single
+        # forward if the client rejects a media attachment.
+        attachment_types = (Video, Record, File)
+        preview = []
+        standalone = []
+        for chain in chains:
+            preview_segments = [
+                segment for segment in chain
+                if not isinstance(segment, attachment_types)
+            ]
+            if preview_segments:
+                preview.append(preview_segments)
+            standalone.extend(
+                [segment] for segment in chain
+                if isinstance(segment, attachment_types)
+            )
+        if not standalone:
+            # An adapter that rejects text/image forwards can still send one
+            # normal message when there is only one short chain.
+            return len(chains) == 1 and await self._send_chains(event, chains)
+        preview_sent = not preview or (
+            await self._send_onebot_forward(event, result, preview)
+        ) is True
+        return await self._send_chains(event, standalone) and preview_sent
 
     async def _send_chains(
         self, event: AstrMessageEvent, chains: list[list[BaseMessageComponent]]
@@ -588,6 +643,10 @@ class MessageSender:
         if not delivery_chains:
             logger.warning("Parser result is empty. Skipping send.")
             return False
+
+        if self.cfg.send.always_forward and isinstance(event, AiocqhttpMessageEvent):
+            all_chains = [chain for _, chains in delivery_chains for chain in chains]
+            return await self._send_merged_result(event, result, all_chains)
 
         all_sent = True
         for forward, chains in delivery_chains:

@@ -173,6 +173,8 @@ class ParserConfig(ConfigNodeContainer):
     csdn: ParserItem
     gitee: ParserItem
     gitlab: ParserItem
+    linuxdo: ParserItem
+    taptap: ParserItem
 
     def __init__(self, nodes: list[dict[str, Any]]):
         super().__init__(nodes, item_cls=ParserItem)
@@ -213,6 +215,7 @@ class SendConfig(ConfigNode):
 
     render_card: bool
     forward_threshold: int
+    always_forward: bool
     onebot_media_base_url: str | None
     audio_to_file: bool
     show_download_fail_tip: bool
