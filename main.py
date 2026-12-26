@@ -1,7 +1,7 @@
 import re
-from asyncio import Task, create_task, gather
+from asyncio import Task, create_task, gather, to_thread
 from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from sys import maxsize
 from time import monotonic
@@ -29,8 +29,10 @@ from .core.exception import ParseException
 from .core.models import LoginStatus
 from .core.models.bilibili import BangumiSelection, BilibiliVideo
 from .core.parsers.bilibili.bangumi import MIB
+from .core.parsers.bilibili.download import DownloadArgs, parse_download_args
 from .core.parsers.bilibili.parser import VideoDownloadOption
 from .core.renderer import SearchCandidateRenderer
+from .core.renderer.help import render_help
 from .core.sender import PREVIEW_SECONDS, MessageSender
 from .core.service import ParserService
 from .core.utils.arbiter import ArbiterContext, EmojiLikeArbiter
@@ -43,6 +45,21 @@ from .core.utils.share import (
 from .core.web_controller import WebController
 
 
+DOWNLOAD_QUESTIONS = (
+    "请发送 AV、BV、ep、ss、md 号或 B 站链接。随时回复「取消下载」退出。",
+    "要下载什么清晰度？例如 720P、1080P、1080P60、4K。回复「默认」选 720P。",
+    "是否压制弹幕？回复「是」或「否」，默认不压制。",
+    "请输入集数或分 P 序号。回复「默认」使用链接指定的剧集或分 P，未指定时选第 1 集或 P1。",
+)
+
+
+@dataclass(slots=True)
+class DownloadGuide:
+    expires_at: float
+    answers: list[str] = field(default_factory=list)
+    busy: bool = False
+
+
 @dataclass(slots=True)
 class BilibiliMenu:
     selection: BangumiSelection | BilibiliVideo
@@ -52,6 +69,7 @@ class BilibiliMenu:
     busy: bool = False
     download_options: tuple[VideoDownloadOption, ...] = ()
     download_option: VideoDownloadOption | None = None
+    direct_title: str = ""
 
 
 VideoRequestKey = tuple[str, BilibiliVideo, bool, str]
@@ -71,7 +89,7 @@ class ParserPlugin(Star):
         self.service = ParserService(self.cfg)
         self.sender = MessageSender(self.cfg, self.service)
         self.search_renderer = SearchCandidateRenderer(self.cfg)
-        self.bilibili_menus: dict[tuple[str, str], BilibiliMenu] = {}
+        self.bilibili_menus: dict[tuple[str, str], BilibiliMenu | DownloadGuide] = {}
         self.bangumi_downloads: dict[tuple[str, str], tuple[DownloadProgress, Task]] = {}
         self.video_requests: dict[VideoRequestKey, VideoRequest] = {}
         self.arbiter = EmojiLikeArbiter()
@@ -168,6 +186,118 @@ class ParserPlugin(Star):
     async def close_parser(self, event: AstrMessageEvent):
         """关闭当前会话的解析"""
         yield event.plain_result(await self._toggle_parser(event, False))
+
+    @filter.command("parserhelp", alias={"解析帮助"})
+    async def parser_help(self, event: AstrMessageEvent):
+        """显示万能解析的指令与使用方法。"""
+        image = await to_thread(
+            render_help, self.cfg.font_path, command_prefix(self.cfg, event),
+            tuple(p.display_name for p in self.service.searchable_platforms()),
+            tuple(p.display_name for p in self.service.find_login_platforms()),
+        )
+        yield event.chain_result([Image.fromBytes(image)])
+
+    @filter.command("bilidown", alias={"下载b站", "下载B站"}, priority=maxsize)
+    async def bilidown(self, event: AstrMessageEvent, args: GreedyStr) -> None:
+        """bilidown [ID 或链接] [清晰度] [是否压制弹幕] [集数或分 P]，留空进入引导。"""
+        event.stop_event()
+        if not self._parser_allowed(event):
+            await event.send(event.plain_result("当前会话未开启解析。"))
+            return
+        try:
+            self.service.bilibili()
+        except ParseException as exc:
+            await event.send(event.plain_result(exc.message))
+            return
+        await self.sender.search_selections.cancel(event)
+        self._prune_menus()
+        key = self._bilibili_key(event)
+        guide = DownloadGuide(monotonic() + PREVIEW_SECONDS)
+        self.bilibili_menus[key] = guide
+        if not args.strip():
+            await event.send(event.plain_result(DOWNLOAD_QUESTIONS[0]))
+            return
+        try:
+            request = parse_download_args(args.split())
+        except ParseException as exc:
+            self.bilibili_menus.pop(key)
+            prefix = command_prefix(self.cfg, event)
+            await event.send(event.plain_result(f"{exc.message}\n发送 {prefix}bilidown 可逐步填写。"))
+            return
+        await self._prepare_download(event, guide, request)
+
+    async def _prepare_download(
+        self, event: AstrMessageEvent, guide: DownloadGuide, args: DownloadArgs,
+    ) -> None:
+        key = self._bilibili_key(event)
+        guide.busy = True
+        menu = None
+        try:
+            details = await self.service.prepare_bili_download(args)
+            if self.bilibili_menus.get(key) is not guide:
+                return
+            menu = BilibiliMenu(
+                details.selection, monotonic() + PREVIEW_SECONDS, danmaku=args.danmaku,
+                busy=True, download_options=details.options, direct_title=details.title,
+            )
+            self.bilibili_menus[key] = menu
+            for number, option in enumerate(details.options, 1):
+                if option.streams.quality == args.quality:
+                    await self._select_quality(event, menu, number)
+                    return
+            await event.send(event.plain_result(
+                f"{details.title}\n所选画质暂不可用，请回复其他画质编号或「取消下载」。\n"
+                + self._quality_list(menu.download_options)
+            ))
+        except Exception as exc:
+            if self.bilibili_menus.get(key) is not (menu or guide):
+                return
+            self.bilibili_menus.pop(key)
+            if isinstance(exc, ParseException):
+                message = exc.message
+            else:
+                logger.warning("Failed to prepare Bilibili download: %s", type(exc).__name__)
+                message = "未能获取视频信息，请核对编号或链接后重试。"
+            prefix = command_prefix(self.cfg, event)
+            await event.send(event.plain_result(f"{message}\n发送 {prefix}bilidown 可重新选择。"))
+        finally:
+            if menu:
+                menu.busy = False
+                menu.expires_at = monotonic() + PREVIEW_SECONDS
+            elif self.bilibili_menus.get(key) is guide:
+                self.bilibili_menus.pop(key)
+
+    async def _answer_download_guide(
+        self, event: AstrMessageEvent, guide: DownloadGuide, text: str,
+    ) -> None:
+        # Let other commands (including prefix-free private chat commands) through.
+        if not text or event.get_extra("_consumed_wake_prefix") or event.get_extra("handlers_parsed_params"):
+            return
+        key = self._bilibili_key(event)
+        if monotonic() >= guide.expires_at:
+            self.bilibili_menus.pop(key, None)
+            prefix = command_prefix(self.cfg, event)
+            await event.send(event.plain_result(f"下载引导已过期，发送 {prefix}bilidown 可重新开始。"))
+            return
+        event.stop_event()
+        if text in {"取消下载", "取消"}:
+            self.bilibili_menus.pop(key, None)
+            await event.send(event.plain_result("已取消下载。"))
+            return
+        if guide.busy:
+            return
+        values = [*guide.answers, text]
+        try:
+            args = parse_download_args(values, guided=True)
+        except ParseException as exc:
+            await event.send(event.plain_result(f"{exc.message} 回复「取消下载」退出。"))
+            return
+        if len(values) == len(DOWNLOAD_QUESTIONS):
+            await self._prepare_download(event, guide, args)
+            return
+        guide.answers = values
+        guide.expires_at = monotonic() + PREVIEW_SECONDS
+        await event.send(event.plain_result(DOWNLOAD_QUESTIONS[len(values)]))
 
     @filter.command("找片")
     async def search_items(self, event: AstrMessageEvent):
@@ -427,6 +557,10 @@ class ParserPlugin(Star):
                 raise
         return sent
 
+    @staticmethod
+    def _quality_list(options: tuple[VideoDownloadOption, ...]) -> str:
+        return "\n".join(f"{index}. {option.label}" for index, option in enumerate(options, 1))
+
     async def _show_quality_menu(self, event: AstrMessageEvent, menu: BilibiliMenu) -> None:
         key = self._bilibili_key(event)
         selection = menu.selection
@@ -443,7 +577,7 @@ class ParserPlugin(Star):
             return
         heading = "请选择弹幕版画质" if menu.danmaku else "请选择下载画质"
         lines = [title, f"{heading}，直接回复编号，或回复「取消下载」。"]
-        lines.extend(f"{index}. {option.label}" for index, option in enumerate(options, 1))
+        lines.append(self._quality_list(options))
         await event.send(event.plain_result("\n".join(lines)))
         menu.download_options = options
 
@@ -470,7 +604,22 @@ class ParserPlugin(Star):
             prompt = f"超过 {limit / MIB:,.0f} MiB 上限，请回复其他画质编号或「取消下载」。"
         else:
             prompt = "回复「确认下载」开始，或回复「取消下载」。"
-        await event.send(event.plain_result(f"{option.label}  {estimate}\n{prompt}"))
+        summary = f"{option.label}  {estimate}"
+        if menu.direct_title:
+            selection = menu.selection
+            if isinstance(selection, BilibiliVideo):
+                reference = f"{selection.bvid}  P{selection.page_index + 1}"
+                duration = selection.duration
+            else:
+                reference = f"ep{selection.episode.id}"
+                duration = selection.episode.duration
+            if duration:
+                reference += f"  时长 {duration // 60}:{duration % 60:02d}"
+            mode = "压制弹幕" if menu.danmaku else "无弹幕"
+            summary = f"{menu.direct_title}\n{reference}\n{option.label}  {mode}\n{estimate}"
+            if exceeds_limit:
+                prompt += "\n" + self._quality_list(menu.download_options)
+        await event.send(event.plain_result(f"{summary}\n{prompt}"))
         if not exceeds_limit:
             menu.download_option = option
 
@@ -485,7 +634,7 @@ class ParserPlugin(Star):
             if job in self.video_requests:
                 await event.send(event.plain_result("这个版本正在处理，请稍候。"))
                 return
-            label = "弹幕版" if menu.danmaku else "高清版"
+            label = "弹幕版" if menu.danmaku else "普通版"
             progress = DownloadProgress(f"{selection.bvid} P{selection.page_index + 1} {label} {option.label}")
             progress.stage = "正在准备视频"
             task = create_task(self._send_requested_video(event, job, option, progress))
@@ -507,11 +656,14 @@ class ParserPlugin(Star):
         self, event: AstrMessageEvent, text: str, *, quoted: BangumiSelection | BilibiliVideo | None = None,
     ) -> bool:
         text = text.strip()
+        key = self._bilibili_key(event)
+        menu = self.bilibili_menus.get(key)
+        if not quoted and isinstance(menu, DownloadGuide):
+            await self._answer_download_guide(event, menu, text)
+            return True
         is_number = re.fullmatch(r"[0-9]{1,6}", text) is not None
         if not is_number and text not in {"确认下载", "取消下载"}:
             return False
-        key = self._bilibili_key(event)
-        menu = self.bilibili_menus.get(key)
         if quoted and menu and menu.busy:
             event.stop_event()
             await event.send(event.plain_result("上一条请求正在处理，请稍候。"))
@@ -520,7 +672,7 @@ class ParserPlugin(Star):
             self._prune_menus()
             menu = BilibiliMenu(quoted, monotonic() + PREVIEW_SECONDS, danmaku=text == "2")
             self.bilibili_menus[key] = menu
-        if menu is None:
+        if not isinstance(menu, BilibiliMenu):
             return False
         number = int(text) if is_number else 0
         selection = menu.selection
@@ -536,18 +688,27 @@ class ParserPlugin(Star):
             if now >= menu.expires_at + PREVIEW_SECONDS:
                 return False
             event.stop_event()
+            if menu.direct_title:
+                prefix = command_prefix(self.cfg, event)
+                await event.send(event.plain_result(f"下载确认已过期，请重新发送 {prefix}bilidown。"))
+                return True
             kind = "番剧" if isinstance(selection, BangumiSelection) else "视频"
             await event.send(event.plain_result(f"{kind}选单已过期，请重新发送{kind}链接"))
             return True
         event.stop_event()
         if menu.busy:
+            if menu.direct_title and text == "取消下载":
+                self.bilibili_menus.pop(key)
+                await event.send(event.plain_result("已取消下载。"))
             return True
         menu.busy = True
         try:
             if text == "取消下载":
                 menu.download_options = ()
                 menu.download_option = None
-                if isinstance(event, AiocqhttpMessageEvent):
+                if menu.direct_title:
+                    await event.send(event.plain_result("已取消下载。"))
+                elif isinstance(event, AiocqhttpMessageEvent):
                     await event.send(event.plain_result("已取消下载。可重新引用解析聊天记录选择。"))
                 else:
                     await event.send(event.plain_result("已取消下载。回 1 可重新选择画质，回 2 查看其他剧集。"))
@@ -588,7 +749,8 @@ class ParserPlugin(Star):
             menu.busy = False
             menu.expires_at = monotonic() + PREVIEW_SECONDS
             if (
-                isinstance(event, AiocqhttpMessageEvent) and self.bilibili_menus.get(key) is menu
+                (menu.direct_title or isinstance(event, AiocqhttpMessageEvent))
+                and self.bilibili_menus.get(key) is menu
                 and not menu.select_episode and not menu.download_options
             ):
                 self.bilibili_menus.pop(key)

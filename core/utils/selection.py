@@ -9,6 +9,7 @@ from astrbot.core.utils.session_waiter import USER_SESSIONS, SessionFilter
 _MANAGEMENT_COMMANDS = {
     "开启解析", "关闭解析", "开启本群解析", "关闭本群解析",
     "下载进度", "暂停下载", "继续下载",
+    "parserhelp", "解析帮助", "bilidown", "下载b站", "下载B站",
 }
 
 
@@ -26,9 +27,10 @@ class SearchSelectionFilter(SessionFilter):
             self.active
             and event.unified_msg_origin == self.session_id
             and event.get_sender_id() == self.sender_id
-            and event.message_str.strip() not in _MANAGEMENT_COMMANDS
         ):
-            return f"parser-search:{self.session_id}:{self.selection_id}"
+            parts = str(event.message_str).split(maxsplit=1)
+            if not parts or parts[0] not in _MANAGEMENT_COMMANDS:
+                return f"parser-search:{self.session_id}:{self.selection_id}"
         return f"parser-search-inactive:{self.selection_id}"
 
 

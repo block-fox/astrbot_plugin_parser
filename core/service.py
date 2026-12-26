@@ -34,6 +34,7 @@ from .models import (
 from .models.login import LoginCredential
 from .parsers import BaseParser, BilibiliParser, QQChannelParser
 from .parsers.bilibili.bangumi import Bangumi
+from .parsers.bilibili.download import DownloadArgs, DownloadDetails, resolve_download
 from .parsers.base import LoginFlow
 from .renderer import Renderer
 from .utils.debounce import Debouncer
@@ -346,6 +347,10 @@ class ParserService:
         if not isinstance(parser, BilibiliParser):
             raise ContentUnavailableError("B 站解析器未启用")
         return parser
+
+    async def prepare_bili_download(self, args: DownloadArgs) -> DownloadDetails:
+        async with self._parse_slots:
+            return await resolve_download(self.bilibili(), args)
 
     def bangumi(self) -> Bangumi:
         return self.bilibili().bangumi

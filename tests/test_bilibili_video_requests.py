@@ -1,6 +1,8 @@
 """Verify the OneBot forward, quote routing, and deferred Bilibili media."""
 
 from asyncio import Event, gather, wait_for
+from base64 import b64decode
+from io import BytesIO
 from dataclasses import replace
 from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -9,7 +11,9 @@ import pytest
 from astrbot.api.event import MessageChain
 from astrbot.core.message.components import Plain, Reply, Video
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
+from astrbot.core.star.star_handler import star_handlers_registry
 from bilibili_api.video import VideoQuality
+from PIL import Image as PillowImage
 from data.plugins.astrbot_plugin_parser.core import sender as delivery
 from data.plugins.astrbot_plugin_parser.core.config import PluginConfig
 from data.plugins.astrbot_plugin_parser.core.downloaders.progress import current_download
@@ -28,6 +32,7 @@ from data.plugins.astrbot_plugin_parser.core.models.bilibili import (
     BilibiliVideo,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.danmaku import _Timeline
+from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.download import parse_download_args
 from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.parser import (
     BilibiliParser,
     VideoDownloadOption,
@@ -446,3 +451,141 @@ async def test_group_switch_checks_role_and_applies_to_whole_group(setup_chat):
     event.is_admin.return_value = True
     assert "已关闭" in await anext(plugin.close_parser(event))
     assert plugin.cfg.save_config.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_help_and_download_command_registration(setup_chat, plugin_dir):
+    plugin, _, event = setup_chat
+    plugin.cfg.font_path = plugin_dir / "resources" / "HYSongYunLangHeiW-1.ttf"
+    handlers = star_handlers_registry.get_handlers_by_module_name(ParserPlugin.__module__)
+    commands = {h.handler_name: h.event_filters[0] for h in handlers if h.handler_name in {"parser_help", "bilidown"}}
+    assert commands["parser_help"].equals("解析帮助")
+    assert commands["parser_help"].equals("parserhelp")
+    assert commands["bilidown"].equals("下载b站")
+    event.is_at_or_wake_command = True
+    for raw, expected in (("bilidown", ""), ("下载b站 ss1 720p 是 3", "ss1 720p 是 3")):
+        event.get_message_str.return_value = raw
+        assert commands["bilidown"].filter(event, {})
+        event.set_extra.assert_called_with("parsed_params", {"args": expected})
+    help_message = await anext(plugin.parser_help(event))
+    data = b64decode(help_message.chain[0].file.removeprefix("base64://"))
+    with PillowImage.open(BytesIO(data)) as image:
+        assert image.format == "PNG" and image.height > image.width >= 1000
+        image.verify()
+
+
+@pytest.mark.asyncio
+async def test_bilidown_default_and_explicit_part_wait_for_confirmation(setup_chat, monkeypatch):
+    plugin, parser, event = setup_chat
+    video = SimpleNamespace(get_info=AsyncMock(return_value={
+        "bvid": PART.bvid, "title": "标题", "pages": [
+            {"cid": 12, "duration": 12, "part": "前篇"},
+            {"cid": PART.cid, "duration": PART.duration, "part": "后篇"},
+        ],
+    }))
+    monkeypatch.setattr(parser, "_get_video", AsyncMock(return_value=video))
+    monkeypatch.setattr(parser, "video_options", AsyncMock(return_value=(HD, SD)))
+    monkeypatch.setattr(parser, "estimate_download", AsyncMock(return_value=1024 * 1024))
+    monkeypatch.setattr(parser, "requested_video", AsyncMock())
+    plugin.sender.send_parse_result = AsyncMock(return_value=True)
+    await plugin.bilidown(event, "av2")
+    parser._get_video.assert_awaited_once_with(avid=2)
+    summary = event.send.await_args.args[0]
+    assert all(label in summary for label in ("前篇", "P1", "720P", "无弹幕", "1.0 MiB", "确认下载"))
+    await reply(plugin, event, "取消下载")
+    assert not plugin.bilibili_menus and not plugin.video_requests
+    await plugin.bilidown(event, f"https://www.bilibili.com/video/{PART.bvid}/?p=2 1080p 是")
+    summary = event.send.await_args.args[0]
+    assert all(label in summary for label in ("后篇", "P2", "1080P", "压制弹幕", "0:45"))
+    parser.requested_video.assert_not_awaited()
+    assert not plugin.video_requests
+    await reply(plugin, event, "确认下载")
+    assert "1080P" in await anext(plugin.bangumi_download_progress(event))
+    await gather(*(job.task for job in plugin.video_requests.values()))
+    parser.requested_video.assert_awaited_once_with(PART, HD, danmaku=True)
+    assert not plugin.bilibili_menus
+    await plugin.bilidown(event, f"{PART.bvid} 720P 否 3")
+    assert "共 2 个分 P" in event.send.await_args.args[0]
+    assert not plugin.bilibili_menus
+
+
+@pytest.mark.asyncio
+async def test_bilidown_guided_md_episode_and_quality_reselection(setup_chat, monkeypatch):
+    plugin, parser, event = setup_chat
+    season = {"code": 0, "result": {"title": "测试番剧", "episodes": [
+        {"id": 11, "title": "1", "long_title": "开篇", "cid": 1},
+        {"id": 22, "title": "2", "long_title": "续篇", "cid": 2},
+    ]}}
+    api = AsyncMock(side_effect=[{"code": 0, "result": {"media": {"season_id": 12}}}, season, season])
+    monkeypatch.setattr(parser.bangumi, "_get", api)
+    monkeypatch.setattr(parser.bangumi, "download_options", AsyncMock(return_value=(HD, SD)))
+    monkeypatch.setattr(parser.bangumi, "estimate_download", AsyncMock(return_value=1024))
+    monkeypatch.setattr(parser.bangumi, "download", AsyncMock())
+    plugin.sender.send_parse_result = AsyncMock(return_value=True)
+    await plugin.bilidown(event, "")
+    assert "md" in event.send.await_args.args[0]
+    event.get_sender_id.return_value = "999"
+    await reply(plugin, event, "md444")
+    assert event.send.await_count == 1
+    event.get_sender_id.return_value = "102"
+    await reply(plugin, event, "https://www.bilibili.com/bangumi/media/md444/")
+    assert "清晰度" in event.send.await_args.args[0]
+    await reply(plugin, event, "540p")
+    assert "清晰度可填" in event.send.await_args.args[0]
+    await reply(plugin, event, "4K")
+    await reply(plugin, event, "是")
+    assert "集数" in event.send.await_args.args[0]
+    await reply(plugin, event, "第2集")
+    assert api.await_args_list[0].kwargs["params"] == {"media_id": 444}
+    assert api.await_args_list[1].kwargs["params"] == {"season_id": 12}
+    assert "画质暂不可用" in event.send.await_args.args[0]
+    await reply(plugin, event, "确认下载")
+    assert "请先回复画质编号" in event.send.await_args.args[0]
+    await reply(plugin, event, "2")
+    assert all(s in event.send.await_args.args[0] for s in ("第2话", "ep22", "720P", "压制弹幕"))
+    assert not plugin.bangumi_downloads
+    await reply(plugin, event, "确认下载")
+    await plugin.bangumi_downloads[plugin._bilibili_key(event)][1]
+    episode = parser.bangumi.download_options.await_args.args[0]
+    parser.bangumi.download.assert_awaited_once_with(episode, SD, danmaku=True)
+    await plugin.bilidown(event, "ep22")
+    assert "第2话" in event.send.await_args.args[0]
+    await reply(plugin, event, "取消下载")
+    assert not plugin.bilibili_menus
+
+
+@pytest.mark.asyncio
+async def test_bilidown_short_link_and_group_scope(setup_chat, monkeypatch):
+    plugin, parser, event = setup_chat
+    redirect = AsyncMock(return_value="https://www.bilibili.com/bangumi/play/ss123?from=share")
+    monkeypatch.setattr("data.plugins.astrbot_plugin_parser.core.parsers.bilibili.download.resolve_redirect", redirect)
+    episode = BangumiEpisode(1, "1", "标题", "", "", 42, 43, "", 45, None, False)
+    selection = BangumiSelection("番剧", episode, (episode,))
+    monkeypatch.setattr(parser.bangumi, "select_episode", AsyncMock(return_value=selection))
+    monkeypatch.setattr(parser.bangumi, "download_options", AsyncMock(return_value=(SD,)))
+    monkeypatch.setattr(parser.bangumi, "estimate_download", AsyncMock(return_value=None))
+    try:
+        await plugin.bilidown(event, "https://b23.tv/example 默认 否")
+        parser.bangumi.select_episode.assert_awaited_once_with("ss", 123, None)
+        assert "确认下载" in event.send.await_args.args[0]
+        await plugin.bilidown(event, "")
+        await reply(plugin, event, "取消下载")
+        assert not plugin.bilibili_menus
+        plugin.cfg.rules.blacklist = [event.unified_msg_origin]
+        await plugin.bilidown(event, "https://b23.tv/example")
+        assert "未开启解析" in event.send.await_args.args[0]
+        redirect.assert_awaited_once()
+    finally:
+        await parser.close_session()
+
+
+@pytest.mark.parametrize(("params", "quality", "danmaku", "number"), [
+    ("ss1", VideoQuality._720P, False, None),
+    ("av170001 1080P60 1 P2", VideoQuality._1080P_60, True, 2),
+    ("md99 默认 是 3", VideoQuality._720P, True, 3),
+    ("ss1 是 3", VideoQuality._720P, True, 3),
+    ("ep22 第2集", VideoQuality._720P, False, 2),
+])
+def test_bilidown_parameters(params, quality, danmaku, number):
+    args = parse_download_args(params.split())
+    assert (args.quality, args.danmaku, args.episode) == (quality, danmaku, number)

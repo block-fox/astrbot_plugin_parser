@@ -506,15 +506,21 @@ class BilibiliParser(BaseParser):
             raise DownloadException("当前没有可选的下载画质。")
         return tuple(options)
 
-    async def download_options(
-        self, part: BilibiliVideo, *, danmaku: bool,
+    async def video_options(
+        self, part: BilibiliVideo, *, video: Video | None = None,
     ) -> tuple[VideoDownloadOption, ...]:
         if part.duration > self.cfg.max_duration:
             raise DurationLimitException
-        video = await self._get_video(bvid=part.bvid)
+        if video is None:
+            video = await self._get_video(bvid=part.bvid)
         data = await video.get_download_url(page_index=part.page_index)
         maximum = max(self.video_quality, VideoQuality._1080P, key=lambda q: q.value)
-        options = self.quality_options(data, maximum)
+        return self.quality_options(data, maximum)
+
+    async def download_options(
+        self, part: BilibiliVideo, *, danmaku: bool,
+    ) -> tuple[VideoDownloadOption, ...]:
+        options = await self.video_options(part)
         if danmaku:
             return options
         hd = tuple(
@@ -559,7 +565,7 @@ class BilibiliParser(BaseParser):
         if danmaku:
             video = await self._get_video(bvid=part.bvid)
             path = await self.danmaku.render(video, part.cid, path, self.cfg.max_size)
-        label = "弹幕版视频" if danmaku else "高清版视频"
+        label = "弹幕版视频" if danmaku else "视频"
         content = VideoContent(MediaSource.from_path(path), duration=part.duration)
         return self.result(
             send_groups=[

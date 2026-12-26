@@ -12,7 +12,13 @@ from bilibili_api.video import Video, VideoQuality
 
 from ...downloaders import AiohttpDownloader
 from ...downloaders.progress import current_download
-from ...exception import ContentUnavailableError, DownloadException, DownloadLimitException, SizeLimitException
+from ...exception import (
+    ContentUnavailableError,
+    DownloadException,
+    DownloadLimitException,
+    ParseException,
+    SizeLimitException,
+)
 from ...models import Author, ImageContent, MediaSource, ParseResult, SendGroup, VideoContent
 from ...models.bilibili import BangumiEpisode, BangumiOverview, BangumiSelection, BilibiliDetails
 from ...utils.transcode import transcode_video_audio_to_lc
@@ -93,7 +99,19 @@ class Bangumi:
             response.raise_for_status()
             return _record(await response.json(content_type=None))
 
-    async def preview(self, kind: str, content_id: int) -> ParseResult:
+    async def _season(
+        self, kind: str, content_id: int,
+    ) -> tuple[dict, BangumiSelection | None]:
+        if kind == "md":
+            media = await self._get(
+                "/pgc/review/user", f"{WEB_BASE_URL}/bangumi/media/md{content_id}",
+                params={"media_id": content_id},
+            )
+            result = _record(media.get("result"))
+            content_id = _number(_record(result.get("media")).get("season_id"))
+            if media.get("code") != 0 or not content_id:
+                raise ContentUnavailableError("B 站未返回这个 md 号对应的番剧。")
+            kind = "ss"
         url = f"{WEB_BASE_URL}/bangumi/play/{kind}{content_id}"
         parameter = "ep_id" if kind == "ep" else "season_id"
         response = await self._get("/pgc/view/web/season", url, params={parameter: content_id})
@@ -122,6 +140,27 @@ class Bangumi:
             episodes = (episode,)
 
         title = str(data.get("season_title") or data.get("title") or "B 站影视")
+        selection = BangumiSelection(title, episode, episodes) if episode is not None else None
+        return data, selection
+
+    async def select_episode(
+        self, kind: str, content_id: int, number: int | None,
+    ) -> BangumiSelection:
+        _, selection = await self._season(kind, content_id)
+        if selection is None:
+            raise ContentUnavailableError("未找到可下载的剧集，请核对番剧或剧集编号。")
+        if number is None:
+            return selection
+        if not 1 <= number <= len(selection.episodes):
+            raise ParseException(f"该番剧共 {len(selection.episodes)} 集，请选择范围内的集数。")
+        return BangumiSelection(selection.title, selection.episodes[number - 1], selection.episodes)
+
+    async def preview(self, kind: str, content_id: int) -> ParseResult:
+        data, selection = await self._season(kind, content_id)
+        url = f"{WEB_BASE_URL}/bangumi/play/{kind}{content_id}"
+        episode = selection.episode if selection else None
+        title = str(data.get("season_title") or data.get("title") or "B 站影视")
+        season_cover = cover_url(data.get("cover"))
         intro = str(data.get("evaluate") or "")
         score = _record(data.get("rating")).get("score")
         latest = str(_record(data.get("new_ep")).get("desc") or "")
@@ -165,7 +204,6 @@ class Bangumi:
             Author(str(uploader["uname"]), avatar=self._cover(cover_url(uploader.get("avatar"))))
             if uploader.get("uname") else None
         )
-        selection = BangumiSelection(title, episode, episodes) if episode is not None else None
         episode_title = "  ".join(filter(None, (title, episode.label, episode.title))) if episode else title
         return self.parser.result(
             url=episode.url if episode else url,
