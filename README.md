@@ -64,7 +64,7 @@ _✨ 万能解析 ✨_
 
 ## 🎨 效果图
 
-B 站视频和番剧使用 Playwright 离线排版。Windows 使用已安装的 Edge，Linux 请在 AstrBot 的 Python 环境中运行 `python -m playwright install --with-deps chromium --only-shell` 并安装中文字体。浏览器不可用时自动回退到 Pillow。
+B 站视频和番剧使用 Pillow 生成高清 PNG。卡片展示当前分 P 或剧集的弹幕选段，普通视频还展示同一 UP 主的其他投稿。评论图片按原比例排版，过长的卡片自动分页。QQ 聊天记录里的解析文本按内容分段，过长的简介或评论会提示前往原视频查看。
 
 通用媒体卡片使用 Pillow 渲染，效果图如下
 

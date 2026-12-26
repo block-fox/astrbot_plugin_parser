@@ -546,6 +546,36 @@ async def test_bilibili_sends_preview_while_both_videos_are_loading(
 
 
 @pytest.mark.asyncio
+async def test_bilibili_long_text_is_grouped_in_one_nested_forward(make_parser_config, monkeypatch, tmp_path):
+    cfg = make_parser_config("bilibili")
+    cfg.send.render_card = True
+    sender = sender_module.MessageSender(cfg, ParserService(cfg))
+    monkeypatch.setattr(sender.renderer, "render_cards", AsyncMock(return_value=[tmp_path / "a.png", tmp_path / "b.png"]))
+    comment = BilibiliComment("评论者", "评论原文。" * 600, replies=[BilibiliComment("回复者", "回复内容" * 200)])
+    result = ParseResult(
+        Platform("bilibili", "B站"), title="标题", text="简介 " + "几千字的简介。" * 400,
+        url="https://www.bilibili.com/video/BV1BxCcz4EXR", extra={"info": "多行总结\n" * 200},
+        bilibili=BilibiliDetails("BV1BxCcz4EXR", 1, 10, 2, 3, 4, 5, 6, 7, comments=[comment]),
+        send_groups=[SendGroup(copy_card_text=True)],
+    )
+    event = Mock(spec=AiocqhttpMessageEvent)
+    event.get_self_id.return_value = "12345"
+    event.chain_result.side_effect = lambda chain: chain
+    assert await sender.send_parse_result(event, result)
+    event.send.assert_awaited_once()
+    record = event.send.await_args.args[0][0]
+    assert len(record.nodes) == 3
+    assert all(isinstance(node.content[0], Image) for node in record.nodes[:2])
+    sections = {n.name: n.content[0].text for n in record.nodes[-1].content}
+    assert sections["解析文本"].startswith(result.url)
+    assert all(len(value) <= 450 for value in sections.values())
+    for label in ("视频简介", "评论 1", "评论 1 的回复", "AI 总结"):
+        assert "请前往原视频查看全文" in sections[label]
+    assert result.text.endswith("几千字的简介。" * 400)
+    assert comment.message == "评论原文。" * 600
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reject_video", [False, True])
 async def test_bilibili_sends_native_videos_when_merged_forward_is_rejected(
     make_parser_config, monkeypatch, tmp_path, reject_video,
@@ -556,7 +586,7 @@ async def test_bilibili_sends_native_videos_when_merged_forward_is_rejected(
     sender = sender_module.MessageSender(config, ParserService(config))
     card = tmp_path / "card.png"
     card.write_bytes(b"card")
-    monkeypatch.setattr(sender.renderer, "render_card", AsyncMock(return_value=card))
+    monkeypatch.setattr(sender.renderer, "render_cards", AsyncMock(return_value=[card]))
     monkeypatch.setattr(sender_module, "transcode_video_audio_to_lc", AsyncMock(side_effect=lambda path: path))
     register = AsyncMock(side_effect=["high-token", "low-token", "high-retry", "low-retry"])
     monkeypatch.setattr(sender_module.file_token_service, "register_file", register)
@@ -608,14 +638,14 @@ async def test_bilibili_sends_native_videos_when_merged_forward_is_rejected(
     assert [node["type"] for node in nodes] == [
         "image", "node", "text", "video", "text", "video",
     ]
-    assert nodes[1]["data"]["nickname"] == "解析文本"
-    [inner_text] = nodes[1]["data"]["content"]
-    assert inner_text["type"] == "text"
-    text = inner_text["data"]["text"]
-    assert text.startswith(result.url + "\n\n")
-    assert "作者简介" in text
-    assert "7 人在看" in text
-    assert "IP属地：福建" in text
+    nested = payload["messages"][1]["data"]["content"]
+    assert [node["data"]["nickname"] for node in nested] == ["解析文本", "UP 主", "评论 1"]
+    assert all(node["type"] == "node" for node in nested)
+    texts = [node["data"]["content"][0]["data"]["text"] for node in nested]
+    assert texts[0].startswith(result.url + "\n")
+    assert "7 人在看" in texts[0]
+    assert "作者简介" in texts[1]
+    assert "IP属地：福建" in texts[2]
     for label, node, token in (("高清", 3, "high-token"), ("低清", 5, "low-token")):
         assert nodes[node - 1]["data"]["text"] == f"{label}："
         assert payload["messages"][node]["data"]["content"] == [{
@@ -630,7 +660,7 @@ async def test_bilibili_sends_native_videos_when_merged_forward_is_rejected(
         assert [node["data"]["content"][0]["type"] for node in fallback] == [
             "image", "node", "text", "text",
         ]
-        assert fallback[1]["data"]["content"] == [nodes[1]]
+        assert fallback[1]["data"]["content"] == nested
         assert [
             call.kwargs["message"][0]["data"]["file"]
             for call in bot.send_group_msg.await_args_list

@@ -18,7 +18,7 @@ from astrbot.api import logger
 
 from ..config import PluginConfig
 from ..models import GraphicsContent, MediaSource, ParseResult, VideoContent
-from .bilibili_card import render_bilibili_card
+from .bilibili_card import render_bilibili_card, render_bilibili_pages
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -225,6 +225,7 @@ class Renderer:
     ):
         self.cfg = config
         self._load_media = load_media
+        self._bilibili_render_slot = asyncio.Lock()
         self.EMOJI_SOURCE = EmojiCDNSource(
             base_url=self.cfg.emoji_cdn,
             style=self.cfg.emoji_style,
@@ -306,6 +307,14 @@ class Renderer:
         )
         await self._draw_sections(ctx, sections)
         return image
+
+    async def render_cards(self, result: ParseResult) -> list[Path]:
+        """Render a chat preview, splitting long Bilibili galleries across PNGs."""
+        if result.bilibili:
+            async with self._bilibili_render_slot:
+                return await render_bilibili_pages(result, self.cfg, self._load_media)
+        path = await self.render_card(result)
+        return [path] if path else []
 
     async def render_card(self, result: ParseResult) -> Path | None:
         """Render a parsed result as a PNG card in the temporary directory.

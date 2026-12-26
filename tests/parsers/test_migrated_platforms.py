@@ -596,6 +596,7 @@ async def test_bilibili_episode_uses_episode_stats_and_season_audience(make_pars
         return {"code": 0, "data": {}}
 
     monkeypatch.setattr(parser.bangumi, "_get", get)
+    monkeypatch.setattr("data.plugins.astrbot_plugin_parser.core.parsers.bilibili.bangumi.fetch_danmaku", AsyncMock(return_value=[]))
     result = await parser.bangumi.preview("ep", 812)
     details = result.bilibili
     assert (details.views, details.danmaku, details.likes) == (623, 42, 78)

@@ -235,7 +235,7 @@ class MessageSender:
 
         if render_card:
             try:
-                if image_path := await self.renderer.render_card(result):
+                for image_path in await self.renderer.render_cards(result):
                     segs.append(self._image_from_path(image_path))
             except Exception:
                 logger.exception("Failed to prepare parser preview card")
@@ -375,25 +375,16 @@ class MessageSender:
 
         return meta
 
-    def _copyable_card_text(self, result: ParseResult) -> str:
-        author = result.author.name if result.author else ""
+    def _copyable_sections(self, result: ParseResult) -> list[tuple[str, str]]:
         if details := result.bilibili:
-            metadata, actions, tags, comments = details.text_sections(result.timestamp, self.cfg.timezone)
-            author_section = "\n".join(filter(None, (author, result.author.description if result.author else "")))
-            summary = f"AI 总结\n{result.extra_info}" if result.extra_info else ""
-            description = (
-                "\n".join(details.bangumi_overview.text_lines())
-                if details.bangumi_overview else result.text
-            )
-            return "\n\n".join(filter(None, (
-                result.url, result.title, author_section, metadata, actions,
-                description, "" if details.bangumi_overview else tags, summary, comments,
-            )))
+            return details.text_sections(result, self.cfg.timezone)
+        author = result.author.name if result.author else ""
         timestamp = result.formatted_datetime()
         byline = " · ".join(filter(None, (author, timestamp)))
-        return "\n\n".join(
+        text = "\n\n".join(
             filter(None, (result.title, byline, result.text, result.extra_info))
         )
+        return [("解析文本", text)] if text else []
 
     async def _send_preview_and_videos(
         self,
@@ -429,14 +420,16 @@ class MessageSender:
                 media_base_url=media_base_url,
             )
             chains = [[segment] for segment in preview_segments]
-            if preview.copy_card_text and (copyable_text := self._copyable_card_text(result)):
-                text = Plain(copyable_text)
+            if preview.copy_card_text and (sections := self._copyable_sections(result)):
                 if isinstance(event, AiocqhttpMessageEvent):
+                    # A single chain of sibling nodes forms one nested chat record.
                     chains.append([
-                        Node(uin=event.get_self_id(), name="解析文本", content=[text])
+                        Node(uin=event.get_self_id(), name=label, content=[Plain(text)])
+                        for label, text in sections
                     ])
                 else:
-                    chains.append([text])
+                    for label, text in sections:
+                        chains.append([Plain(text if label == "解析文本" else f"【{label}】\n{text}")])
             if isinstance(event, AiocqhttpMessageEvent) and (
                 result.merge_video_messages or self.cfg.send.always_forward
             ):

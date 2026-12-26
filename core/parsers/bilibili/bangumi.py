@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
 from aiohttp import ClientError, ClientTimeout
-from bilibili_api.video import VideoQuality
+from bilibili_api.video import Video, VideoQuality
 
 from ...downloaders import AiohttpDownloader
 from ...downloaders.progress import current_download
@@ -18,7 +18,7 @@ from ...models import Author, ImageContent, MediaSource, ParseResult, SendGroup,
 from ...models.bilibili import BangumiEpisode, BangumiOverview, BangumiSelection, BilibiliDetails
 from ...utils.transcode import transcode_video_audio_to_lc
 from .common import WEB_BASE_URL
-from .presentation import _asset, _number, _optional, _record, hot_comments, related_videos
+from .presentation import _asset, _number, _optional, _record, fetch_danmaku, hot_comments
 
 if TYPE_CHECKING:
     from .parser import BilibiliParser, VideoStreams
@@ -164,7 +164,7 @@ class Bangumi:
         )
         if sections:
             for extra in (sections[0].get("episodes") or ())[:5]:
-                if image := _asset(_record(extra).get("cover"), self.parser.downloader):
+                if image := _asset(_record(extra).get("cover"), self.parser.downloader, width=520):
                     overview.extras.append((str(extra.get("title") or ""), str(extra.get("long_title") or ""), image))
         details.bangumi_overview = overview
         uploader = _record(data.get("up_info"))
@@ -207,18 +207,14 @@ class Bangumi:
         if episode is None or not episode.aid:
             return details
 
-        episode_stats, online, comments, recommendations = await gather(
+        episode_stats, online, comments, details.danmaku_list = await gather(
             self._episode_stats(episode),
             _optional(self._get(
                 "/x/player/online/total", episode.url, params={"aid": episode.aid, "cid": episode.cid},
             )),
             self._comments(episode),
-            _optional(self._get(
-                "/pgc/season/web/related/recommend", episode.url, params={"season_id": data.get("season_id")},
-            )),
+            fetch_danmaku(Video(aid=episode.aid), episode.cid, episode.duration, 16),
         )
-        related = _record(recommendations.get("data")) or _record(recommendations.get("result"))
-        details.related = related_videos(related.get("season") or (), self.parser.downloader, series=True)
         if episode_stats:
             details.stat_scope = ""
         for field, key in (

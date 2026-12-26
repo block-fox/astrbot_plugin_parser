@@ -1,333 +1,538 @@
-"""Load Bilibili card media and provide a Pillow fallback for browserless hosts."""
+"""Pillow layout for high-resolution Bilibili cards and comment galleries."""
 
 import asyncio
 import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from uuid import uuid4
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from astrbot.api import logger
+from ..models import MediaSource, ParseResult
+from ..models.bilibili import BangumiOverview, BilibiliComment, BilibiliDetails, BilibiliImage, format_bilibili_time
 
-from ..models.bilibili import BangumiOverview, BilibiliComment, BilibiliImage, format_bilibili_time
-from .bilibili_web import render_web_card
-
-
-_BROWSER_SLOTS = asyncio.Semaphore(2)
-WIDTH = 1060
-LEFT = 30
-RIGHT = WIDTH - LEFT
+WIDTH = 2048
+MARGIN = 54
+RIGHT = WIDTH - MARGIN
+MAIN = MARGIN + 1360
+SIDE = MAIN + 44
+PAGE_HEIGHT = 5200
 INK = "#18191c"
-MUTED = "#6d7480"
-GRAY = "#e3e5e7"
-ORANGE = "#ffb027"
+GRAY = "#61666d"
+MUTED = "#848a93"
+LINE = "#e3e5e7"
+SOFT = "#f4f5f7"
+BLUE = "#008ac5"
+PINK = "#fb7299"
+LANCZOS = Image.Resampling.LANCZOS
 
 
-@lru_cache(maxsize=32)
-def _icon(folder: Path, name: str) -> Image.Image | None:
-    try:
-        with Image.open(folder / f"{name}.png") as image:
-            icon = image.convert("RGBA")
-            return icon.crop(icon.getbbox())
-    except OSError:
-        return None
+def _count(value: int) -> str:
+    for scale, unit in ((100_000_000, "亿"), (10_000, "万")):
+        if value >= scale:
+            return f"{value / scale:.1f}".removesuffix(".0") + unit
+    return str(value)
 
 
-def _image(path: Path | None) -> Image.Image | None:
-    if path is None:
-        return None
+def _color(value: str, default: str) -> str:
+    return value if re.fullmatch(r"#[0-9a-fA-F]{6}", value) else default
+
+
+@lru_cache(maxsize=20)
+def _font(path: Path, size: int):
+    return ImageFont.truetype(str(path), size, layout_engine=ImageFont.Layout.BASIC)
+
+
+def _dimensions(path: Path) -> tuple[int, int] | None:
     try:
         with Image.open(path) as image:
-            return image.convert("RGBA")
-    except (OSError, ValueError):
+            if image.getexif().get(274) in (5, 6, 7, 8):
+                return image.height, image.width
+            return image.size
+    except (OSError, ValueError, Image.DecompressionBombError):
         return None
+
+
+def _paste(canvas: Image.Image, path: Path, box: tuple[int, int, int, int],
+           radius: int, fit: bool, tint: str, crop_alpha: bool, region: tuple | None) -> None:
+    x, y, w, h = box
+    try:
+        with Image.open(path) as source:
+            if not crop_alpha and region is None:
+                source.draft("RGB", (w, h))
+            ImageOps.exif_transpose(source, in_place=True)
+            if region:
+                image = source.resize((w, h), LANCZOS, box=region)
+                canvas.paste(image, (x, y), image if image.mode == "RGBA" else None)
+                return
+            if crop_alpha:
+                source = source.crop(source.getbbox())
+            if fit:
+                image = ImageOps.fit(source, (w, h), method=LANCZOS)
+            else:
+                image = ImageOps.contain(source, (w, h), method=LANCZOS)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return
+    x += (w - image.width) // 2
+    y += (h - image.height) // 2
+    if image.mode not in ("RGB", "RGBA"):
+        image = image.convert("RGBA")
+    alpha = image.getchannel("A") if image.mode == "RGBA" else None
+    if tint:
+        image = Image.new("RGB", image.size, tint)
+    if radius:
+        mask = Image.new("L", image.size)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, image.width - 1, image.height - 1), radius, fill=255)
+        if alpha is not None:
+            mask.paste(alpha, mask=mask)
+        alpha = mask
+    canvas.paste(image, (x, y), alpha)
+
+
+@dataclass
+class _Page:
+    """Keep only drawing commands until all line breaks and picture sizes are known."""
+
+    height: int = 0
+    commands: list[Callable[[Image.Image, ImageDraw.ImageDraw], None]] = field(default_factory=list)
+
+    def paint(self) -> Image.Image:
+        image = Image.new("RGB", (WIDTH, self.height), "white")
+        draw = ImageDraw.Draw(image)
+        for command in self.commands:
+            command(image, draw)
+        return image
 
 
 class BilibiliCard:
-    def __init__(self, font_path: Path, folder: Path, paths: dict):
-        self.fonts = {size: ImageFont.truetype(str(font_path), size)
-                      for size in (13, 14, 15, 16, 17, 18, 22, 31)}
-        self.folder = folder
+    def __init__(self, config, paths: dict[MediaSource, Path | None]):
+        self.font_path = config.font_path
+        self.folder = config.resource_dir / "bilibili"
+        self.zone = config.timezone
         self.paths = paths
-        self.image = Image.new("RGB", (WIDTH, 1500), "white")
-        self.draw = ImageDraw.Draw(self.image)
-        self.y = 28
+        self.pages = [_Page()]
+        self.y = MARGIN
 
-    def reserve(self, bottom: int) -> None:
-        if bottom > self.image.height:
-            expanded = Image.new("RGB", (WIDTH, bottom + 512), "white")
-            expanded.paste(self.image)
-            self.image = expanded
-            self.draw = ImageDraw.Draw(expanded)
+    def room(self, height: int) -> None:
+        if self.y + height + MARGIN > PAGE_HEIGHT:
+            self.pages[-1].height = min(PAGE_HEIGHT, self.y + MARGIN)
+            self.pages.append(_Page())
+            self.y = MARGIN
 
-    def label(self, x: int, y: int, text: str, size: int, color: str = INK, *, bold=False):
-        self.reserve(y + size + 8)
-        self.draw.text((x, y), text, font=self.fonts[size], fill=color, anchor="lt",
-                       stroke_width=int(bold), stroke_fill=color)
+    def path(self, item: BilibiliImage | MediaSource | None) -> Path | None:
+        source = item.source if isinstance(item, BilibiliImage) else item
+        return self.paths.get(source.origin) if source else None
 
-    def width(self, text: str, size: int) -> int:
-        return round(self.fonts[size].getlength(text))
+    def label(self, x, y, text, size, color=INK, *, bold=False):
+        font = _font(self.font_path, size)
+        pos = (round(x), round(y + size / 2))
+        self.pages[-1].commands.append(
+            lambda _, draw: draw.text(pos, text, fill=color, font=font, anchor="lm", stroke_width=int(bold))
+        )
 
-    def fit_text(self, text: str, size: int, width: int) -> str:
-        single = " ".join(text.split())
-        if self.width(single, size) <= width:
-            return single
-        while self.width(single + "…", size) > width:
-            single = single[:-1]
-        return single + "…"
+    def box(self, x, y, w, h, color, radius=0):
+        rect = (x, y, x + w - 1, y + h - 1)
+        self.pages[-1].commands.append(
+            lambda _, draw: draw.rounded_rectangle(rect, radius=radius, fill=color)
+        )
 
-    def paragraph(self, text: str, x: int, y: int, size: int, *, color=INK, emotes=None, max_width=None) -> int:
-        right = x + max_width if max_width is not None else RIGHT
-        line_height = size + 9
-        left = x
+    def picture(self, path, x, y, w, h, *, radius=0, fit=False, tint="", crop_alpha=False, region=None):
+        if not path:
+            return
+        box = round(x), round(y), max(1, round(w)), max(1, round(h))
+        self.pages[-1].commands.append(
+            lambda image, _: _paste(image, path, box, radius, fit, tint, crop_alpha, region)
+        )
+
+    def icon(self, name, x, y, size, tint=""):
+        self.picture(self.folder / f"{name}.png", x, y, size, size, tint=tint)
+
+    def width(self, text, size):
+        return round(_font(self.font_path, size).getlength(text))
+
+    def fit(self, text, size, width):
+        text = " ".join(text.split())
+        if self.width(text, size) <= width:
+            return text
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self.width(text[:mid] + "…", size) <= width:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo] + "…"
+
+    def flow(self, text, left, right, size, color=INK, *, bold=False, start=None, emotes=None, links=()):
+        """Wrap rich text without splitting inline emotes or coloring unrelated text."""
+        if not text:
+            return
+        line_height = size + 16
+        x = start if start is not None else left
         emotes = emotes or {}
-        for line_index, line in enumerate(text.split("\n")):
-            if line_index:
-                y += line_height
+        tokens = sorted(set(links).union(emotes) - {""}, key=len, reverse=True)
+        pattern = "(" + "|".join(map(re.escape, tokens)) + ")" if tokens else ""
+        self.room(line_height)
+        for index, line in enumerate(text.replace("\r", "").split("\n")):
+            if index:
+                self.y += line_height
+                self.room(line_height)
                 x = left
-            for part in re.split(r"(\[[^\[\]\n]+\])", line):
-                emoji = self.media(emotes.get(part))
-                if emoji is not None:
-                    if x + size > right:
-                        x, y = left, y + line_height
-                    self.paste(emoji, x, y, size + 1, size + 1)
-                    x += size + 4
+            for part in re.split(pattern, line) if pattern else [line]:
+                if not part:
                     continue
-                run, run_x = "", x
-                for character in part:
-                    advance = self.width(character, size)
+                if path := self.path(emotes.get(part)):
+                    if x + size + 10 > right:
+                        self.y += line_height
+                        self.room(line_height)
+                        x = left
+                    self.picture(path, x, self.y - 3, size + 7, size + 7)
+                    x += size + 10
+                    continue
+                run = ""
+                run_x = x
+                shade = BLUE if part in links else color
+                for char in part:
+                    advance = self.width(char, size)
                     if x + advance > right and x > left:
-                        self.label(run_x, y, run, size, color)
-                        x, y = left, y + line_height
-                        run, run_x = "", x
-                    run += character
+                        if run:
+                            self.label(run_x, self.y, run, size, shade, bold=bold)
+                        self.y += line_height
+                        self.room(line_height)
+                        run_x = x = left
+                        run = ""
+                    run += char
                     x += advance
                 if run:
-                    self.label(run_x, y, run, size, color)
-        return y + line_height
+                    self.label(run_x, self.y, run, size, shade, bold=bold)
+        self.y += line_height
 
-    def media(self, attachment: BilibiliImage | None):
-        return _image(self.paths.get(attachment.source.origin)) if attachment else None
-
-    def paste(self, image, x, y, w, h, *, circle=False, fill=False):
-        w, h = round(w), round(h)
-        self.reserve(round(y) + h)
-        resized = ImageOps.fit(image, (w, h)) if fill or circle else ImageOps.contain(image, (w, h))
-        if circle:
-            mask = Image.new("L", resized.size)
-            ImageDraw.Draw(mask).ellipse((0, 0, w - 1, h - 1), fill=255)
-            resized.putalpha(mask)
-        self.image.paste(resized, (round(x), round(y)), resized)
-
-    def icon(self, name: str, x: int, y: int, size: int):
-        if icon := _icon(self.folder, name):
-            self.paste(icon, x, y, size, size)
-
-    def divider(self, x=LEFT):
-        self.draw.line((x, self.y, RIGHT, self.y), fill=GRAY)
-
-    @staticmethod
-    def compact(value: int) -> str:
-        return f"{value / 10000:.1f} 万" if value >= 10000 else f"{value:,}"
-
-    def top(self, result, details, zone):
-        title_bottom = self.paragraph(result.title, LEFT, self.y + 6, 31, max_width=720)
-        overview = details.bangumi_overview
-        if result.author and overview is None:
-            avatar = result.author.avatar
-            if image := _image(self.paths.get(avatar.origin) if avatar else None):
-                self.paste(image, 788, self.y, 38, 38, circle=True)
-            self.label(836, self.y, self.fit_text(result.author.name, 17, 193), 17, INK)
-            if result.author.description:
-                bio = self.fit_text(result.author.description, 13, 193)
-                self.label(836, self.y + 24, bio, 13, MUTED)
-        self.y = max(title_bottom, self.y + 42) + 8
-        x = LEFT
-        for value in details.metadata(result.timestamp, zone):
-            if x + self.width(value, 14) > RIGHT:
-                self.y += 23
-                x = LEFT
-            if value == details.weekly:
-                w = self.width(value, 14) + 28
-                self.draw.rounded_rectangle((x, self.y - 3, x + w, self.y + 19), 3, fill="#fff7e9")
-                self.icon("weekly", x + 5, self.y, 14)
-                self.label(x + 21, self.y, value, 14, ORANGE)
-                x += w + 11
-            else:
-                self.label(x, self.y, value, 14, MUTED)
-                x += self.width(value, 14) + 18
-        self.y += 32
-        cover = details.cover or (result.video_contents[0].cover if result.video_contents else None)
-        if image := _image(self.paths.get(cover.origin) if cover else None):
-            self.paste(image, LEFT, self.y, 1000, 563, fill=True)
-            self.y += 581
-        for index, (icon, count) in enumerate((
-            ("like", details.likes), ("coin", details.coins),
-            ("favorite", details.favorites), ("share", details.shares),
-        )):
-            x = LEFT + index * 132
-            self.icon(icon, x, self.y, 26)
-            self.label(x + 37, self.y + 6, self.compact(count), 16, MUTED)
-        self.y += 43
-        self.divider()
-        self.y += 23
-        if overview is not None:
-            self.bangumi_intro(overview, result.author)
-            return
-        if result.text:
-            self.y = self.paragraph(result.text.removeprefix("简介 "), LEFT, self.y, 17) + 10
-        x = LEFT
-        for tag in details.tags:
-            tag = self.fit_text(tag, 15, RIGHT - LEFT - 25)
-            w = self.width(tag, 15) + 25
-            if x + w > RIGHT:
-                x, self.y = LEFT, self.y + 39
-            self.reserve(self.y + 34)
-            self.draw.rounded_rectangle((x, self.y, x + w, self.y + 30), 15, fill="#f1f2f3")
-            self.label(x + 12, self.y + 7, tag, 15, MUTED)
-            x += w + 10
-        if details.tags:
-            self.y += 47
-        if result.extra_info:
-            summary_y = self.y
-            self.label(LEFT + 13, self.y, "AI 总结", 14, MUTED, bold=True)
-            self.y = self.paragraph(result.extra_info, LEFT + 13, self.y + 25, 15, color=MUTED) + 16
-            self.draw.line((LEFT, summary_y, LEFT, self.y - 10), fill="#b8bec6", width=2)
-
-    def bangumi_intro(self, overview: BangumiOverview, author) -> None:
-        top = self.y
-        poster = _image(self.paths.get(overview.poster.origin)) if overview.poster else None
-        poster_width, poster_height = 146, 196
-        x = LEFT
-        if poster is not None:
-            poster = ImageOps.fit(poster, (poster_width, poster_height))
-            mask = Image.new("L", poster.size)
-            ImageDraw.Draw(mask).rounded_rectangle(
-                (0, 0, poster_width - 1, poster_height - 1), radius=6, fill=255,
-            )
-            self.reserve(top + poster_height)
-            self.image.paste(poster, (LEFT, top), mask)
-            x += poster_width + 17
-
-        self.y = self.paragraph(overview.title, x, top + 2, 22) + 3
-        if overview.audience:
-            self.y = self.paragraph(overview.audience, x, self.y, 14, color=MUTED)
-        if overview.release:
-            self.y = self.paragraph(overview.release, x, self.y + 2, 14, color=MUTED)
-        if overview.cast:
-            self.y = self.paragraph("声优  " + overview.cast, x, self.y, 14, color=MUTED)
-        if overview.synopsis:
-            self.y = self.paragraph("简介  " + overview.synopsis, x, self.y, 15)
-
-        footer_x = x
-        if overview.score:
-            self.label(x, self.y + 3, f"{overview.score} 分", 22, "#ff9052")
-            if overview.rating_count:
-                self.label(x, self.y + 30, overview.rating_count, 13, MUTED)
-            footer_x += max(self.width(overview.rating_count, 13), self.width(f"{overview.score} 分", 22)) + 20
+    def top(self, result: ParseResult, info: BilibiliDetails, cover: MediaSource | None):
+        author = result.author
+        start = self.y
+        self.flow(result.title, MARGIN, MAIN, 40, bold=True)
+        self.y += 10
+        x = MARGIN
+        for value in info.metadata(result.timestamp, self.zone):
+            weekly = value == info.weekly
+            value = self.fit(value, 23, MAIN - MARGIN - 56)
+            width = self.width(value, 23) + (52 if weekly else 0)
+            if x + width > MAIN:
+                x = MARGIN
+                self.y += 42
+            if weekly:
+                self.box(x, self.y - 7, width, 40, "#fff6e6", 8)
+                self.icon("weekly", x + 9, self.y - 1, 26)
+            self.label(x + (41 if weekly else 0), self.y, value, 23, "#e78912" if weekly else GRAY)
+            x += width + 26
+        bottom = self.y + 58
         if author:
-            avatar = _image(self.paths.get(author.avatar.origin)) if author.avatar else None
-            name = self.fit_text(author.name, 14, RIGHT - footer_x - 45)
-            label_x = footer_x + 11
-            badge_width = self.width(name, 14) + (47 if avatar else 22)
-            self.reserve(self.y + 42)
-            self.draw.rounded_rectangle((footer_x, self.y + 4, footer_x + badge_width, self.y + 36), 6, fill="#f1f2f3")
-            if avatar:
-                self.paste(avatar, label_x, self.y + 8, 24, 24, circle=True)
-                label_x += 29
-            self.label(label_x, self.y + 13, name, 14, "#fb7299")
-        if overview.score or author:
-            self.y += 47
-        if poster is not None:
-            self.y = max(self.y, top + poster_height)
-        self.y += 18
-
-    def avatar(self, comment: BilibiliComment, x: int, y: int, size: int):
-        avatar = self.media(comment.avatar)
-        if avatar is not None and not any(layer.kind == "avatar" for layer in comment.avatar_layers):
-            self.paste(avatar, x, y, size, size, circle=True)
-        for layer in comment.avatar_layers:
-            px, py = x + (layer.x + .5) * size, y + (layer.y + .5) * size
-            w, h = layer.width * size, layer.height * size
-            layer_image = self.media(layer.image)
-            if layer.kind == "avatar":
-                layer_image = layer_image if layer_image is not None else avatar
-            if layer.badge:
-                layer_image = _icon(self.folder, layer.badge)
-            if layer_image is not None:
-                self.paste(layer_image, px, py, w, h, circle=layer.kind == "avatar")
-            elif re.fullmatch(r"#[\da-fA-F]{8}", layer.color):
-                self.reserve(round(py + h) + 1)
-                self.draw.ellipse((px, py, px + w, py + h), fill="#" + layer.color[-6:])
-
-    def comment(self, entry: BilibiliComment, zone, *, child=False):
-        avatar_x, body_x, size = (98, 136, 27) if child else (31, 98, 46)
-        self.avatar(entry, avatar_x, self.y, size)
-        name = self.fit_text(entry.name, 15, 430)
-        color = entry.nickname_color if re.fullmatch(r"#[\da-fA-F]{6}", entry.nickname_color) else MUTED
-        self.label(body_x, self.y + 4, name, 15, color)
-        self.icon(f"level_{entry.level}", body_x + self.width(name, 15) + 9, self.y + 5, 25)
-        if image := self.media(entry.card):
-            image = image.crop(image.getbbox())
-            self.paste(image, 906, self.y - 3, 34, 27)
-            if entry.card_number:
-                self.label(946, self.y + 4, self.fit_text(entry.card_number, 13, 82), 13, MUTED)
-        self.y = self.paragraph(entry.message, body_x, self.y + 29, 16 if child else 18, emotes=entry.emotes)
-        pic_x = body_x
-        for picture in entry.pictures:
-            if image := self.media(picture):
-                if pic_x + 170 > RIGHT:
-                    self.y += 225
-                    pic_x = body_x
-                self.paste(image, pic_x, self.y, 170, 216)
-                pic_x += 183
-        if pic_x != body_x:
-            self.y += 225
-        info = " · ".join(filter(None, (format_bilibili_time(entry.timestamp, zone), entry.location)))
-        self.label(body_x, self.y, info, 13, MUTED)
-        like_x = body_x + self.width(info, 13) + 17
-        self.icon("comment-like", like_x, self.y, 13)
-        self.label(like_x + 19, self.y, f"{entry.likes:,}", 13, MUTED)
-        self.y += 31
-        for reply in entry.replies:
-            self.comment(reply, zone, child=True)
-        if entry.reply_hint:
-            self.label(body_x, self.y, entry.reply_hint, 13, MUTED)
-            self.y += 27
-        if not child:
-            self.divider(body_x)
-            self.y += 23
-
-    def render(self, result, details, zone):
-        self.top(result, details, zone)
-        self.divider()
+            self.y = start
+            self.picture(self.path(author.avatar), SIDE, self.y, 92, 92, radius=46, fit=True)
+            text_x = SIDE + 113
+            name = self.fit(author.name, 29, RIGHT - text_x)
+            self.label(text_x, self.y, name, 29, _color(info.author_color, INK), bold=True)
+            self.y += 45
+            if info.followers is not None:
+                self.label(text_x, self.y, f"粉丝 {_count(info.followers)}", 23, GRAY)
+                self.y += 36
+            if author.description:
+                self.label(text_x, self.y, self.fit(author.description, 22, RIGHT - text_x), 22, MUTED)
+                self.y += 37
+            bottom = max(bottom, self.y + 23, start + 122)
+        self.y = bottom
+        self.sidebar(result, info)
+        sidebar_bottom = self.y
+        self.y = bottom
+        if path := self.path(cover):
+            self.box(MARGIN, self.y, 1360, 765, "#101114", 12)
+            self.picture(path, MARGIN, self.y, 1360, 765, radius=12)
+            self.y += 782
+        for i, (name, count) in enumerate((
+            ("like", info.likes), ("coin", info.coins), ("favorite", info.favorites), ("share", info.shares),
+        )):
+            x = MARGIN + i * 203
+            self.icon(name, x, self.y + 5, 50, GRAY)
+            self.label(x + 64, self.y + 17, _count(count), 27, GRAY)
+        self.y += 83
+        self.box(MARGIN, self.y, MAIN - MARGIN, 2, LINE)
+        self.y += 28
+        if info.bangumi_overview:
+            self.series(info.bangumi_overview)
+        else:
+            self.flow(result.text.removeprefix("简介 "), MARGIN, MAIN, 29)
+            self.tags(info.tags)
+        if result.extra_info:
+            self.room(104)
+            self.y += 18
+            self.label(MARGIN, self.y, "AI 总结", 26, BLUE, bold=True)
+            self.y += 45
+            self.flow(result.extra_info, MARGIN, MAIN, 26, GRAY)
+        if len(self.pages) == 1:
+            self.y = max(self.y, sidebar_bottom)
         self.y += 24
-        self.label(LEFT, self.y, "评论", 22, bold=True)
-        self.label(84, self.y + 5, f"{details.comment_count:,}", 14, MUTED)
-        if details.comments:
-            self.label(155, self.y + 5, "最热", 15)
-        self.y += 49
-        for comment in details.comments:
-            self.comment(comment, zone)
-        return self.image.crop((0, 0, WIDTH, self.y + 3))
+
+    def tags(self, tags):
+        if not tags:
+            return
+        x = MARGIN
+        self.y += 14
+        self.room(60)
+        for tag in tags:
+            tag = self.fit(tag, 24, MAIN - MARGIN - 48)
+            width = self.width(tag, 24) + 44
+            if x + width > MAIN:
+                x = MARGIN
+                self.y += 66
+                self.room(60)
+            self.box(x, self.y, width, 52, SOFT, 26)
+            self.label(x + 22, self.y + 13, tag, 24, GRAY)
+            x += width + 18
+        self.y += 60
+
+    def series(self, overview: BangumiOverview):
+        start = self.y
+        x = MARGIN
+        if poster := self.path(overview.poster):
+            self.picture(poster, x, self.y, 248, 332, radius=12, fit=True)
+            x += 276
+        self.flow(overview.title, x, MAIN, 34, bold=True)
+        self.flow(overview.audience, x, MAIN, 24, GRAY)
+        self.flow(overview.release, x, MAIN, 24, GRAY)
+        if overview.score:
+            self.label(x, self.y + 3, f"{overview.score} 分", 30, "#fa8e3c", bold=True)
+            self.label(x + 130, self.y + 8, overview.rating_count, 23, GRAY)
+            self.y += 52
+        if overview.cast:
+            self.flow("声优　" + overview.cast, x, MAIN, 24, GRAY)
+        self.flow(overview.synopsis, x, MAIN, 27)
+        if poster:
+            self.y = max(self.y, start + 332)
+        if overview.extras:
+            self.room(292)
+            self.y += 26
+            self.label(MARGIN, self.y, self.fit(" · ".join(overview.sections), 24, MAIN - MARGIN), 24, GRAY)
+            self.y += 46
+            for index, (label, title, cover) in enumerate(overview.extras):
+                x = MARGIN + index * 275
+                self.picture(self.path(cover), x, self.y, 256, 144, radius=9, fit=True)
+                self.label(x, self.y + 158, self.fit(f"{label}  {title}", 22, 256), 22, GRAY)
+            self.y += 202
+
+    def sidebar(self, result: ParseResult, info: BilibiliDetails):
+        width = RIGHT - SIDE
+        self.box(SIDE, self.y, width, 72, SOFT, 12)
+        self.label(SIDE + 24, self.y + 20, "弹幕列表", 29, bold=True)
+        count = _count(info.danmaku) + " 条"
+        self.label(RIGHT - 24 - self.width(count, 23), self.y + 24, count, 23, GRAY)
+        self.y += 94
+        if info.danmaku_list:
+            self.label(SIDE + 16, self.y, "时间", 22, MUTED)
+            self.label(SIDE + 124, self.y, "弹幕内容", 22, MUTED)
+            self.y += 43
+            for row in info.danmaku_list:
+                self.label(SIDE + 16, self.y, row.time, 22, MUTED)
+                self.label(SIDE + 124, self.y, self.fit(row.text, 24, width - 134), 24, GRAY)
+                self.y += 48
+        else:
+            self.label(SIDE + 16, self.y, "暂未获取到弹幕" if info.danmaku else "暂无弹幕", 24, MUTED)
+            self.y += 50
+        if result.bangumi:
+            self.episodes(result.bangumi, info.bangumi_overview)
+        elif info.uploads:
+            self.y += 16
+            self.box(SIDE, self.y, width, 2, LINE)
+            self.label(SIDE, self.y + 26, "UP 主的其他视频", 29, bold=True)
+            self.y += 81
+            for video in info.uploads:
+                x = SIDE + 222
+                self.box(SIDE, self.y, 202, 114, SOFT, 10)
+                self.picture(self.path(video.cover), SIDE, self.y, 202, 114, radius=10, fit=True)
+                if video.duration:
+                    length = self.width(video.duration, 18) + 16
+                    self.box(SIDE + 194 - length, self.y + 78, length, 29, "#24252a", 5)
+                    self.label(SIDE + 202 - length, self.y + 83, video.duration, 18, "white")
+                first = self.fit(video.title, 25, RIGHT - x)
+                if first != video.title and first.endswith("…"):
+                    self.label(x, self.y + 2, first[:-1], 25)
+                    self.label(x, self.y + 38, self.fit(video.title[len(first)-1:], 25, RIGHT - x), 25)
+                else:
+                    self.label(x, self.y + 2, first, 25)
+                meta = f"{_count(video.views)} 播放 · {_count(video.danmaku)} 弹幕"
+                self.label(x, self.y + 84, self.fit(meta, 21, RIGHT - x), 21, MUTED)
+                self.y += 140
+
+    def episodes(self, selection, overview):
+        episodes = selection.episodes
+        current = selection.episode.id
+        self.y += 18
+        self.label(SIDE, self.y, "选集", 29, bold=True)
+        self.label(SIDE + 84, self.y + 4, f"共 {len(episodes)} 话", 22, GRAY)
+        self.y += 54
+        if overview and len(overview.season_titles) > 1:
+            x = SIDE
+            for title in overview.season_titles:
+                title_width = self.width(title, 23)
+                if x > SIDE and x + title_width > RIGHT:
+                    self.y += 38
+                    x = SIDE
+                color = BLUE if title == overview.current_season else GRAY
+                self.label(x, self.y, self.fit(title, 23, RIGHT - x), 23, color)
+                x += title_width + 24
+            self.y += 46
+        index = next((i for i, ep in enumerate(episodes) if ep.id == current), 0)
+        first = max(0, min(index // 5 - 2, (len(episodes) - 1) // 5 - 5)) * 5
+        for i, ep in enumerate(episodes[first:first + 30]):
+            x = SIDE + i % 5 * 109
+            if i and not i % 5:
+                self.y += 85
+            active = ep.id == current
+            self.box(x, self.y, 96, 72, "#dff6fd" if active else SOFT, 10)
+            label = self.fit(ep.number or ep.title, 25, 86)
+            self.label(x + (96 - self.width(label, 25)) // 2, self.y + (34 if ep.badge else 23), label, 25, BLUE if active else INK)
+            if ep.badge:
+                badge = self.fit(ep.badge, 16, 84)
+                self.label(x + (96 - self.width(badge, 16)) // 2, self.y + 5, badge, 16, PINK)
+        self.y += 90
+
+    def avatar(self, entry: BilibiliComment, x: int, size: int):
+        avatar = self.path(entry.avatar)
+        if not any(layer.kind == "avatar" for layer in entry.avatar_layers):
+            self.picture(avatar, x, self.y, size, size, radius=size // 2, fit=True)
+        for layer in entry.avatar_layers:
+            px = x + (layer.x + .5) * size
+            py = self.y + (layer.y + .5) * size
+            w, h = layer.width * size, layer.height * size
+            path = self.path(layer.image)
+            if layer.kind == "avatar":
+                self.picture(path or avatar, px, py, w, h, radius=round(w / 2), fit=True)
+            elif layer.badge:
+                self.icon(layer.badge, px, py, w)
+            elif path:
+                self.picture(path, px, py, w, h)
+            elif re.fullmatch(r"#[\da-fA-F]{8}", layer.color):
+                self.box(round(px), round(py), round(w), round(h), "#" + layer.color[-6:], round(w / 2))
+
+    def gallery(self, pictures, left, name):
+        images = []
+        for picture in pictures:
+            path = self.path(picture)
+            if path and (size := _dimensions(path)):
+                images.append((path, size))
+        # Give tall screenshots their own rows and split them at full reading width.
+        columns = 2 if len(images) > 1 and all(h <= 2.5 * w for _, (w, h) in images) else 1
+        gap = 20
+        available = (RIGHT - left - (columns - 1) * gap) // columns
+        for i in range(0, len(images), columns):
+            row = []
+            for path, (w, h) in images[i:i + columns]:
+                # Preserve the original aspect ratio, especially for phone screenshots.
+                scale = min(available / w, max(1, 720 / max(w, h)))
+                if h * scale > 3000:
+                    self.tall_picture(path, w, h, left, name)
+                    continue
+                row.append((path, max(1, round(w * scale)), max(1, round(h * scale))))
+            if not row:
+                continue
+            height = max(h for _, _, h in row)
+            if self.y + height + 146 > PAGE_HEIGHT - MARGIN:
+                self.room(height + 146)
+                self.label(left, self.y, self.fit(name + " · 评论配图", 25, RIGHT - left), 25, GRAY)
+                self.y += 48
+            x = left
+            for path, w, h in row:
+                self.picture(path, x, self.y, w, h, radius=10)
+                x += w + gap
+            self.y += height + gap
+
+    def tall_picture(self, path: Path, width: int, height: int, left: int, name: str):
+        target = min(width, RIGHT - left, 1080)
+        top = 0
+        while top < height:
+            if PAGE_HEIGHT - self.y - MARGIN < 800:
+                self.room(800)
+                self.label(left, self.y, self.fit(name + " · 评论配图", 25, RIGHT - left), 25, GRAY)
+                self.y += 48
+            space = PAGE_HEIGHT - self.y - MARGIN - 146
+            stop = min(height, top + int(space * width / target))
+            rows = max(1, round((stop - top) * target / width))
+            self.picture(path, left, self.y, target, rows, region=(0, top, width, stop))
+            self.y += rows + 20
+            top = stop
+
+    def comment(self, entry: BilibiliComment, *, child=False):
+        self.room(240)
+        x, left, size = (MARGIN + 126, MARGIN + 204, 52) if child else (MARGIN + 12, MARGIN + 126, 86)
+        self.avatar(entry, x, size)
+        name = self.fit(entry.name, 26, 720)
+        name_color = _color(entry.nickname_color, GRAY)
+        self.label(left, self.y + 9, name, 26, name_color, bold=True)
+        cursor = left + self.width(name, 26) + 12
+        self.icon(f"level_{entry.level}", cursor, self.y - 8, 60)
+        cursor += 56
+        for shown, badge, color in ((entry.is_uploader, "UP", PINK), (entry.pinned, "置顶", BLUE)):
+            if shown:
+                self.box(cursor, self.y + 5, 60, 34, color, 6)
+                self.label(cursor + 9, self.y + 11, badge, 20, "white", bold=True)
+                cursor += 72
+        if not child and (card := self.path(entry.card)):
+            self.picture(card, RIGHT - 220, self.y - 15, 78, 72, crop_alpha=True)
+            if entry.card_number:
+                self.label(RIGHT - 130, self.y + 8, self.fit(entry.card_number, 20, 130), 20, _color(entry.card_color, MUTED))
+        self.y += 8 if child else 57
+        self.flow(entry.message, left, RIGHT, 28 if child else 31, start=cursor + 12 if child else left,
+                  links=entry.links, emotes=entry.emotes)
+        if child and not entry.message:
+            self.y += 54
+        self.y += 8
+        self.gallery(entry.pictures, left, entry.name)
+        self.room(62)
+        meta = "    ".join(filter(None, (format_bilibili_time(entry.timestamp, self.zone), entry.location)))
+        self.label(left, self.y + 4, meta, 23, MUTED)
+        like_x = left + self.width(meta, 23) + 32
+        self.icon("comment-like", like_x, self.y, 32, MUTED)
+        self.label(like_x + 42, self.y + 4, _count(entry.likes), 23, MUTED)
+        self.y += 62
+        for reply in entry.replies:
+            self.comment(reply, child=True)
+        if entry.reply_hint:
+            self.room(44)
+            self.label(left, self.y, entry.reply_hint, 23, GRAY)
+            self.y += 44
+        if not child:
+            self.box(left, self.y, RIGHT - left, 2, LINE)
+            self.y += 42
+
+    def layout(self, result: ParseResult, info: BilibiliDetails, cover):
+        self.top(result, info, cover)
+        self.room(370)
+        self.box(MARGIN, self.y, RIGHT - MARGIN, 2, LINE)
+        self.y += 40
+        self.label(MARGIN, self.y, "评论", 37, bold=True)
+        total = f"{info.comment_count:,}"
+        self.label(MARGIN + 95, self.y + 8, total, 25, MUTED)
+        if info.comments:
+            self.label(MARGIN + 145 + self.width(total, 25), self.y + 7, "最热", 26, GRAY)
+        self.y += 82
+        for entry in info.comments:
+            self.comment(entry)
+        self.pages[-1].height = self.y + 12
+        return self.pages
 
 
-async def render_bilibili_card(result, details, config, load_media) -> Image.Image:
-    sources = {}
-    if result.author and result.author.avatar:
-        sources[result.author.avatar.origin] = None
-    if cover := details.cover or (result.video_contents[0].cover if result.video_contents else None):
-        sources[cover.origin] = None
-    if overview := details.bangumi_overview:
-        if overview.poster:
-            sources[overview.poster.origin] = None
-        for _, _, image in overview.extras:
-            sources[image.source.origin] = None
-    for comment in details.comments:
-        for image in comment.images():
-            sources[image.source.origin] = None
-    for video in details.related:
-        sources[video.cover.source.origin] = None
+async def _load_paths(result, info, cover, load_media):
+    sources = [cover, result.author.avatar if result.author else None]
+    if overview := info.bangumi_overview:
+        sources.append(overview.poster)
+        sources.extend(item.source for _, _, item in overview.extras)
+    for comment in info.comments:
+        sources.extend(image.source for image in comment.images())
+    sources.extend(video.cover.source for video in info.uploads if video.cover)
+    origins = dict.fromkeys(source.origin for source in sources if source)
+    # Avatars and emotes frequently occur in several layers and replies.
+    unique = {origin.url or origin: origin for origin in origins}
 
     async def load(source):
         try:
@@ -336,16 +541,39 @@ async def render_bilibili_card(result, details, config, load_media) -> Image.Ima
         except Exception:
             return None
 
-    paths = dict(zip(sources, await asyncio.gather(*(load(source) for source in sources)), strict=True))
+    loaded = await asyncio.gather(*(load(source) for source in unique.values()))
+    paths = dict(zip(unique, loaded, strict=True))
+    return {origin: paths[origin.url or origin] for origin in origins}
 
+
+async def _layout(result, details, config, load_media):
+    cover = details.cover or (result.video_contents[0].cover if result.video_contents else None)
+    paths = await _load_paths(result, details, cover, load_media)
+    card = BilibiliCard(config, paths)
+    return await asyncio.to_thread(card.layout, result, details, cover)
+
+
+async def render_bilibili_card(result, details, config, load_media) -> Image.Image:
+    """Single-image API used when embedding a card inside a repost."""
+    pages = await _layout(result, details, config, load_media)
+    return await asyncio.to_thread(pages[0].paint)
+
+
+def _save_pages(pages: list[_Page], folder: Path) -> list[Path]:
+    paths = []
     try:
-        async with _BROWSER_SLOTS:
-            return await asyncio.to_thread(render_web_card, result, details, config, paths, cover)
-    except Exception as exc:
-        logger.warning("Bilibili web card unavailable (%s), using Pillow", type(exc).__name__)
+        for page in pages:
+            path = folder / f"card_{uuid4().hex}.png"
+            paths.append(path)
+            with page.paint() as image:
+                image.save(path, format="PNG", compress_level=4)
+        return paths
+    except Exception:
+        for path in paths:
+            path.unlink(missing_ok=True)
+        raise
 
-    def draw():
-        card = BilibiliCard(config.font_path, config.resource_dir / "bilibili", paths)
-        return card.render(result, details, config.timezone)
 
-    return await asyncio.to_thread(draw)
+async def render_bilibili_pages(result, config, load_media) -> list[Path]:
+    pages = await _layout(result, result.bilibili, config, load_media)
+    return await asyncio.to_thread(_save_pages, pages, config.temp_dir)

@@ -4,8 +4,45 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, tzinfo
+from typing import TYPE_CHECKING
 
 from .media import MediaSource
+
+if TYPE_CHECKING:
+    from .result import ParseResult
+
+CHAT_TEXT_LIMIT = 450
+
+
+def _excerpt(text: str, limit: int = 420) -> str:
+    """Only shorten the copyable chat preview. Keep original strings for the image."""
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    end = max(text.rfind(mark, limit // 2, limit) for mark in ("。", "！", "？", "\n", ". "))
+    cutoff = end + 1 if end >= 0 else limit
+    excerpt = text[:cutoff].rstrip()
+    return excerpt + "…\n内容较长，请前往原视频查看全文。"
+
+
+def _paragraphs(lines: list[str]) -> list[str]:
+    """Keep links intact and pack short related lines into the same forward node."""
+    parts = []
+    current = ""
+    for line in lines:
+        if not line:
+            continue
+        if line.startswith("评论图片 ") and len(line) > CHAT_TEXT_LIMIT:
+            line = "图片链接较长，请前往原视频查看评论图片。"
+        if len(line) > CHAT_TEXT_LIMIT:
+            line = _excerpt(line)
+        if current and len(current) + len(line) + 1 > CHAT_TEXT_LIMIT:
+            parts.append(current)
+            current = ""
+        current = f"{current}\n{line}" if current else line
+    if current:
+        parts.append(current)
+    return parts
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,8 +93,8 @@ class BangumiOverview:
     def text_lines(self) -> list[str]:
         return list(filter(None, (
             self.title, self.audience, self.release,
-            f"声优  {self.cast}" if self.cast else "",
-            f"简介  {self.synopsis}" if self.synopsis else "",
+            f"声优  {_excerpt(self.cast)}" if self.cast else "",
+            f"简介  {_excerpt(self.synopsis)}" if self.synopsis else "",
             " · ".join(filter(None, (
                 f"评分 {self.score} 分" if self.score else "", self.rating_count,
             ))),
@@ -71,13 +108,26 @@ class BilibiliImage:
 
 
 @dataclass(slots=True)
-class RelatedVideo:
+class UploaderVideo:
     title: str
-    author: str
-    cover: BilibiliImage
-    duration: int
+    bvid: str
+    cover: BilibiliImage | None
+    duration: str
     views: int
     danmaku: int
+
+
+@dataclass(frozen=True, slots=True)
+class DanmakuEntry:
+    seconds: int
+    text: str
+
+    @property
+    def time(self) -> str:
+        hours, rest = divmod(self.seconds, 3600)
+        minutes, seconds = divmod(rest, 60)
+        prefix = f"{hours:02}:" if hours else ""
+        return f"{prefix}{minutes:02}:{seconds:02}"
 
 
 @dataclass(slots=True)
@@ -129,8 +179,12 @@ class BilibiliComment:
         for reply in self.replies:
             yield from reply.images()
 
-    def text_lines(self, zone: tzinfo) -> list[str]:
+    def text_lines(self, zone: tzinfo, *, child: bool = False) -> list[str]:
         identity = [self.name]
+        if self.is_uploader:
+            identity.append("UP 主")
+        if self.pinned:
+            identity.append("置顶")
         if self.level:
             identity.append(f"LV{self.level}")
         if self.card_name:
@@ -142,13 +196,9 @@ class BilibiliComment:
             self.location,
             f"{self.likes:,} 赞",
         )))
-        lines = [" · ".join(identity), self.message]
+        lines = [" · ".join(identity), _excerpt(self.message, 160 if child else 320)]
         lines.extend(f"评论图片 {picture.url}" for picture in self.pictures)
         lines.append(details)
-        for reply in self.replies:
-            lines.extend(f"  {line}" for line in reply.text_lines(zone))
-        if self.reply_hint:
-            lines.append(self.reply_hint)
         return lines
 
 
@@ -177,7 +227,8 @@ class BilibiliDetails:
     bangumi_overview: BangumiOverview | None = None
     followers: int | None = None
     author_color: str = ""
-    related: list[RelatedVideo] = field(default_factory=list)
+    uploads: list[UploaderVideo] = field(default_factory=list)
+    danmaku_list: list[DanmakuEntry] = field(default_factory=list)
 
     def metadata(self, timestamp: int | None, zone: tzinfo) -> list[str]:
         return [value for value in (
@@ -187,15 +238,41 @@ class BilibiliDetails:
             f"av{self.aid}" if self.aid else "", self.notice,
         ) if value]
 
-    def text_sections(self, timestamp: int | None, zone: tzinfo) -> tuple[str, str, str, str]:
-        metadata = " · ".join(self.metadata(timestamp, zone))
+    def text_sections(self, result: ParseResult, zone: tzinfo) -> list[tuple[str, str]]:
+        """Return display names and bounded messages for one nested QQ chat record."""
+        sections = []
+
+        def add(label: str, *lines: str | None) -> None:
+            for part in _paragraphs([line for line in lines if line]):
+                sections.append((label, part))
+
+        metadata = " · ".join(self.metadata(result.timestamp, zone))
         actions = (
             f"点赞 {self.likes:,} · 投币 {self.coins:,} · "
-            f"收藏 {self.favorites:,} · 转发 {self.shares:,}"
+            f"收藏 {self.favorites:,} · 转发 {self.shares:,} · 评论 {self.comment_count:,}"
         )
-        tags = "标签 " + " · ".join(self.tags) if self.tags else ""
-        comments = "\n\n".join([
-            f"评论 {self.comment_count:,}" + (" · 最热" if self.comments else ""),
-            *("\n".join(comment.text_lines(zone)) for comment in self.comments),
-        ])
-        return metadata, actions, tags, comments
+        add("解析文本", result.url, result.title, metadata, actions)
+        if author := result.author:
+            followers = f"粉丝 {self.followers:,}" if self.followers is not None else ""
+            add("UP 主", author.name, followers, author.description)
+        if self.bangumi_overview:
+            add("番剧信息", *self.bangumi_overview.text_lines())
+        else:
+            add("视频简介", _excerpt(result.text.removeprefix("简介 ")))
+            if self.tags:
+                add("标签", " · ".join(self.tags))
+        add("AI 总结", result.extra_info)
+        for index, entry in enumerate(self.comments, 1):
+            label = f"评论 {index}"
+            add(label, *entry.text_lines(zone))
+            replies = []
+            for reply in entry.replies:
+                lines = reply.text_lines(zone, child=True)
+                lines[0] = f"↳ {lines[0]}"
+                replies.extend(_paragraphs(lines))
+            add(f"{label} 的回复", *replies, entry.reply_hint)
+        if self.danmaku_list:
+            add("弹幕选段", *(f"{row.time}  {row.text}" for row in self.danmaku_list))
+        if self.uploads:
+            add("UP 主的其他视频", *(f"{item.title}\nhttps://www.bilibili.com/video/{item.bvid}" for item in self.uploads))
+        return sections

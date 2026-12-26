@@ -2,14 +2,16 @@
 
 from asyncio import gather, timeout
 from collections.abc import Awaitable
+from html import unescape
 from urllib.parse import urlsplit
 
 from bilibili_api.comment import CommentResourceType, OrderType, get_comments_lazy
+from bilibili_api.user import User
 from bilibili_api.video import Video
 
 from ...downloaders import AiohttpDownloader
 from ...models.bilibili import (
-    BilibiliAvatarLayer, BilibiliComment, BilibiliDetails, BilibiliImage, RelatedVideo,
+    BilibiliAvatarLayer, BilibiliComment, BilibiliDetails, BilibiliImage, DanmakuEntry, UploaderVideo,
 )
 from .video import VideoInfo
 
@@ -33,13 +35,16 @@ async def _optional(request: Awaitable) -> dict:
         return {}
 
 
-def _asset(url, downloader: AiohttpDownloader) -> BilibiliImage | None:
+def _asset(url, downloader: AiohttpDownloader, *, width: int = 0) -> BilibiliImage | None:
     if not isinstance(url, str) or not url:
         return None
     parts = urlsplit("https:" + url if url.startswith("//") else url)
     if parts.scheme not in {"https", "http"} or not (parts.hostname or "").endswith(".hdslb.com"):
         return None
     clean_url = parts._replace(scheme="https").geturl()
+    if width and "@" not in parts.path and not parts.query:
+        preview = f"{clean_url}@{width}w.webp"
+        return BilibiliImage(clean_url, downloader.download(preview, backup_urls=(clean_url,)))
     return BilibiliImage(clean_url, downloader.download(clean_url, default_suffix=".png"))
 
 
@@ -60,7 +65,7 @@ def _avatar_layers(member: dict, downloader: AiohttpDownloader) -> list[Bilibili
         resource = _record(raw.get("resource"))
         source = _record(_record(resource.get("res_image")).get("image_src"))
         source = source or _record(_record(resource.get("res_animation")).get("webp_src"))
-        media = _asset(_record(source.get("remote")).get("url"), downloader)
+        media = _asset(_record(source.get("remote")).get("url"), downloader, width=160)
         badge = {1: "big-vip", 2: "small-vip"}.get(_number(source.get("local")), "") if kind == "ICON_LAYER" else ""
         draw = _record(_record(resource.get("res_native_draw")).get("draw_src"))
         day = _record(_record(_record(draw.get("draw")).get("color_config")).get("day"))
@@ -78,7 +83,7 @@ def _avatar_layers(member: dict, downloader: AiohttpDownloader) -> list[Bilibili
         if 0 < width <= 2 and 0 < height <= 2 and abs(x) <= 2 and abs(y) <= 2:
             layers.append(BilibiliAvatarLayer(kind.split("_")[0].lower(), x, y, width, height, media, badge, color))
     if not layers:
-        if pendant := _asset(_record(member.get("pendant")).get("image"), downloader):
+        if pendant := _asset(_record(member.get("pendant")).get("image"), downloader, width=160):
             layers.append(BilibiliAvatarLayer("pendent", -.72, -.72, 1.44, 1.44, pendant))
         if badge := {1: "big-vip", 2: "small-vip"}.get(_number(_record(member.get("vip")).get("avatar_subscript"))):
             layers.append(BilibiliAvatarLayer("icon", .19, .19, .33, .33, badge=badge))
@@ -103,7 +108,7 @@ def parse_comment(
         likes=_number(row.get("like")),
         reply_count=_number(row.get("rcount")),
         nickname_color=str(_record(member.get("vip")).get("nickname_color") or ""),
-        avatar=_asset(member.get("avatar"), downloader),
+        avatar=_asset(member.get("avatar"), downloader, width=160),
         avatar_layers=_avatar_layers(member, downloader),
         pictures=[
             image for raw in (content.get("pictures") or ())[:9]
@@ -111,7 +116,7 @@ def parse_comment(
         ],
         emotes={
             label: image for label, raw in _record(content.get("emote")).items()
-            if (image := _asset(_record(raw).get("url"), downloader))
+            if (image := _asset(_record(raw).get("url"), downloader, width=80))
         },
         card=_asset(card.get("image"), downloader),
         card_name=str(card.get("name") or ""),
@@ -147,27 +152,65 @@ def hot_comments(data: dict, downloader: AiohttpDownloader, owner_id: int) -> li
     return comments
 
 
-def related_videos(rows, downloader: AiohttpDownloader, *, series: bool = False) -> list[RelatedVideo]:
+async def fetch_danmaku(video: Video, cid: int, duration: int, limit: int) -> list[DanmakuEntry]:
+    """Sample at most three six-minute segments instead of loading an entire film."""
+    if not cid:
+        return []
+
+    async def segment(index: int) -> list[DanmakuEntry]:
+        try:
+            async with timeout(4):
+                rows = await video.get_danmakus(cid=cid, from_seg=index, to_seg=index)
+            entries = []
+            for row in rows:
+                if row.mode not in (1, 2, 3, 4, 5, 6) or not row.text:
+                    continue
+                text = " ".join(row.text.split())
+                if text:
+                    entries.append(DanmakuEntry(max(0, _number(row.dm_time)), text))
+            return entries
+        except Exception:
+            return []
+
+    last = max(0, duration - 1) // 360
+    batches = await gather(*(segment(index) for index in sorted({0, last // 2, last})))
+    rows = sorted((row for batch in batches for row in batch), key=lambda row: row.seconds)
+    seen = set()
+    unique = []
+    for row in rows:
+        if row.text not in seen:
+            seen.add(row.text)
+            unique.append(row)
+    if len(unique) <= limit:
+        return unique
+    return [unique[i * (len(unique) - 1) // (limit - 1)] for i in range(limit)]
+
+
+def uploader_videos(rows, owner_id: int, details: BilibiliDetails, downloader: AiohttpDownloader) -> list[UploaderVideo]:
     videos = []
+    seen = {details.bvid}
     for row in rows:
         if not isinstance(row, dict) or not row.get("title"):
             continue
-        if series:
-            latest = _record(row.get("new_ep"))
-            picture = latest.get("cover") or row.get("cover")
-            byline = latest.get("index_show") or row.get("subtitle")
-        else:
-            picture = row.get("pic")
-            byline = _record(row.get("owner")).get("name")
-        cover = _asset(str(picture or "") + "@282w_160h_1c.webp", downloader)
-        if not cover:
+        mid = _number(row.get("mid") or _record(row.get("owner")).get("mid"))
+        bvid = str(row.get("bvid") or "")
+        if not owner_id or mid != owner_id or not bvid or bvid in seen:
             continue
+        if details.aid and _number(row.get("aid")) == details.aid:
+            continue
+        seen.add(bvid)
         stat = _record(row.get("stat"))
-        videos.append(RelatedVideo(
-            str(row["title"]), str(byline or ""), cover,
-            _number(row.get("duration")), _number(stat.get("view")), _number(stat.get("danmaku")),
+        picture = str(row.get("pic") or "")
+        cover = _asset(picture, downloader, width=420)
+        duration = row.get("length") or ""
+        if not duration and row.get("duration"):
+            minutes, seconds = divmod(_number(row["duration"]), 60)
+            duration = f"{minutes:02}:{seconds:02}"
+        videos.append(UploaderVideo(
+            unescape(str(row["title"])), bvid, cover, str(duration),
+            _number(row.get("play", stat.get("view"))), _number(row.get("video_review", stat.get("danmaku"))),
         ))
-        if len(videos) == 16:
+        if len(videos) == 3:
             break
     return videos
 
@@ -181,13 +224,19 @@ async def fetch_presentation(
     )
     if not details.aid:
         return details, ""
-    related, online, comments = await gather(
+    pages = raw.get("pages") or ()
+    page = _record(pages[page_index]) if 0 <= page_index < len(pages) else {}
+    cid = _number(page.get("cid") or (raw.get("cid") if not page_index else 0))
+    duration = _number(page.get("duration") or info.duration)
+    related, online, comments, details.danmaku_list, space = await gather(
         _optional(video.get_detail()),
         _optional(video.get_online(page_index=page_index)),
         _optional(get_comments_lazy(
             details.aid, CommentResourceType.VIDEO, order=OrderType.LIKE,
             credential=video.credential,
         )),
+        fetch_danmaku(video, cid, duration, 9),
+        _optional(User(info.owner.mid, credential=video.credential).get_videos(ps=10)),
     )
     profile = _record(related.get("Card"))
     card = _record(profile.get("card"))
@@ -198,7 +247,10 @@ async def fetch_presentation(
         if profile.get("follower") is not None:
             details.followers = _number(profile["follower"])
         details.author_color = str(_record(card.get("vip")).get("nickname_color") or "")
-    details.related = related_videos(related.get("Related") or (), downloader)
+    uploads = _record(space.get("list")).get("vlist") or ()
+    details.uploads = uploader_videos(uploads, info.owner.mid, details, downloader)
+    if not details.uploads:
+        details.uploads = uploader_videos(related.get("Related") or (), info.owner.mid, details, downloader)
     tags = related.get("Tags") or raw.get("tags") or ()
     details.tags = tuple(dict.fromkeys(
         str(tag["tag_name"]) for tag in tags if isinstance(tag, dict) and tag.get("tag_name")
