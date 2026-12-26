@@ -6,6 +6,7 @@ from functools import partial
 from sys import maxsize
 from time import monotonic
 
+from aiocqhttp.exceptions import Error as OneBotError
 from astrbot.api import logger
 from astrbot.api.event import filter
 from astrbot.api.star import Context, Star
@@ -22,7 +23,7 @@ from astrbot.core.platform.sources.qqofficial.qqofficial_message_event import (
 from astrbot.core.star.filter.command import GreedyStr
 from astrbot.core.utils.session_waiter import SessionController, session_waiter
 
-from .core.config import PluginConfig
+from .core.config import PluginConfig, command_prefix
 from .core.downloaders.progress import DownloadProgress, current_download
 from .core.exception import ParseException
 from .core.models import LoginStatus
@@ -55,6 +56,13 @@ class BangumiMenu:
 BANGUMI_MENU_SECONDS = PREVIEW_SECONDS
 
 
+@dataclass(slots=True)
+class VideoRequest:
+    sender: str
+    progress: DownloadProgress
+    task: Task
+
+
 class ParserPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -64,7 +72,7 @@ class ParserPlugin(Star):
         self.search_renderer = SearchCandidateRenderer(self.cfg)
         self.bangumi_menus: dict[tuple[str, str], BangumiMenu] = {}
         self.bangumi_downloads: dict[tuple[str, str], tuple[DownloadProgress, Task]] = {}
-        self.video_requests: dict[tuple[str, BilibiliVideo, bool], Task] = {}
+        self.video_requests: dict[tuple[str, BilibiliVideo, bool], VideoRequest] = {}
         self.arbiter = EmojiLikeArbiter()
         self.web_controller = WebController(context, self.cfg, self.service)
 
@@ -81,7 +89,7 @@ class ParserPlugin(Star):
     async def terminate(self) -> None:
         """Stop the parser service when AstrBot unloads the plugin."""
         tasks = [task for _, task in self.bangumi_downloads.values()]
-        tasks.extend(self.video_requests.values())
+        tasks.extend(request.task for request in self.video_requests.values())
         for task in tasks:
             task.cancel()
         await gather(*tasks, return_exceptions=True)
@@ -103,24 +111,62 @@ class ParserPlugin(Star):
             ),
         )
 
-    @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("开启解析")
+    @staticmethod
+    def _parser_scope(event: AstrMessageEvent) -> str:
+        origin = event.unified_msg_origin
+        if isinstance(event, AiocqhttpMessageEvent) and not event.is_private_chat():
+            # AstrBot can isolate sessions by sender within the same QQ group.
+            group = event.get_group_id()
+            if group and ":" in origin:
+                return f"{origin.rsplit(':', 1)[0]}:{group}"
+        return origin
+
+    @staticmethod
+    async def _can_toggle(event: AstrMessageEvent) -> bool:
+        if event.is_admin() is True:
+            return True
+        if not isinstance(event, AiocqhttpMessageEvent) or event.is_private_chat():
+            return False
+        group_id = event.get_group_id()
+        if not group_id:
+            return False
+        raw = getattr(event.message_obj, "raw_message", None)
+        sender = raw.get("sender") if isinstance(raw, dict) else None
+        role = sender.get("role") if isinstance(sender, dict) else None
+        if not role:
+            try:
+                member = await event.bot.call_action(
+                    "get_group_member_info", group_id=group_id,
+                    user_id=event.get_sender_id(), no_cache=True,
+                )
+            except (OneBotError, OSError, ValueError):
+                logger.warning("Unable to verify the sender's QQ group role")
+                return False
+            role = member.get("role") if isinstance(member, dict) else None
+        return role in ("owner", "admin")
+
+    async def _toggle_parser(self, event: AstrMessageEvent, enabled: bool) -> str:
+        if not await self._can_toggle(event):
+            return "仅群主、群管理员和机器人管理员可以切换解析。"
+        scope = self._parser_scope(event)
+        self.cfg.set_parser_enabled(scope, enabled)
+        if enabled and not self._parser_allowed(event):
+            return "当前会话仍受解析名单限制，请联系机器人管理员。"
+        target = "当前会话" if event.is_private_chat() else "本群"
+        if enabled:
+            return f"已开启{target}解析。"
+        prefix = command_prefix(self.cfg, event)
+        return f"已关闭{target}解析。发送 {prefix}开启解析 可恢复。"
+
+    @filter.command("开启解析", alias={"开启本群解析"})
     async def open_parser(self, event: AstrMessageEvent):
         """开启当前会话的解析"""
-        session_id = event.unified_msg_origin
-        self.cfg.remove_blacklist(session_id)
-        whitelist = self.cfg.rules.whitelist
-        if whitelist and session_id not in whitelist:
-            yield event.plain_result("当前会话不在解析白名单内，仍无法触发自动解析")
-            return
-        yield event.plain_result("已开启，发送链接即可触发解析")
+        yield event.plain_result(await self._toggle_parser(event, True))
 
-    @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("关闭解析")
+    @filter.command("关闭解析", alias={"关闭本群解析"})
     async def close_parser(self, event: AstrMessageEvent):
         """关闭当前会话的解析"""
-        self.cfg.add_blacklist(event.unified_msg_origin)
-        yield event.plain_result("已关闭，本会话不再触发链接解析")
+        yield event.plain_result(await self._toggle_parser(event, False))
 
     @filter.command("找片")
     async def search_items(self, event: AstrMessageEvent):
@@ -145,6 +191,8 @@ class ParserPlugin(Star):
             for platform in platforms
         }
         if initial_command not in {"找片", "找番", "番剧搜索"} and initial_command not in platform_routes:
+            return
+        if not self._parser_allowed(event):
             return
         self.bangumi_menus.pop(self._bangumi_key(event), None)
         selection_id, selection_filter = await self.sender.search_selections.begin(
@@ -208,7 +256,7 @@ class ParserPlugin(Star):
                     replace(
                         result,
                         author=(
-                            f"{platform_names.get(result.platform, result.platform)} · {result.author}"
+                            f"{platform_names.get(result.platform, result.platform)}  {result.author}"
                             if result.author
                             else platform_names.get(result.platform, result.platform)
                         ),
@@ -281,6 +329,9 @@ class ParserPlugin(Star):
         ) -> None:
             nonlocal replacement
             if not self.sender.search_selections.is_current(event, selection_id):
+                controller.stop()
+                return
+            if not self._parser_allowed(selection_event):
                 controller.stop()
                 return
 
@@ -452,7 +503,7 @@ class ParserPlugin(Star):
                         prompt = "回复「确认下载」开始，或回复「取消下载」。"
                     if menu.danmaku:
                         estimate += "，压制弹幕后大小会变化"
-                    await event.send(event.plain_result(f"{option.label} · {estimate}\n{prompt}"))
+                    await event.send(event.plain_result(f"{option.label}  {estimate}\n{prompt}"))
                     if not exceeds_limit:
                         menu.download_option = option
             elif menu.select_episode:
@@ -510,8 +561,10 @@ class ParserPlugin(Star):
         key = self._bangumi_key(event)
         scope = current_download.set(progress)
         try:
+            prefix = command_prefix(self.cfg, event)
             await event.send(event.plain_result(
-                f"正在开始下载{progress.title}（{option.label}）。发送 /下载进度 查看，/暂停下载 暂停。"
+                f"正在开始下载{progress.title}（{option.label}）。"
+                f"发送 {prefix}下载进度 查看进度，{prefix}暂停下载 暂停。"
             ))
             await progress.wait()
             bangumi = self.service.bangumi()
@@ -532,9 +585,17 @@ class ParserPlugin(Star):
 
     @filter.command("下载进度")
     async def bangumi_download_progress(self, event: AstrMessageEvent):
-        """Show the requested episode's current download stage and bytes."""
-        job = self.bangumi_downloads.get(self._bangumi_key(event))
-        yield event.plain_result(job[0].summary() if job else "当前没有进行中的番剧下载")
+        """Show this sender's downloads and FFmpeg progress in the current chat."""
+        key = self._bangumi_key(event)
+        summaries = []
+        if job := self.bangumi_downloads.get(key):
+            summaries.append(job[0].summary())
+        summaries.extend(
+            request.progress.summary()
+            for (origin, _, _), request in self.video_requests.items()
+            if (origin, request.sender) == key
+        )
+        yield event.plain_result("\n\n".join(summaries) or "当前没有进行中的下载或弹幕压制任务。")
 
     @filter.command("暂停下载")
     async def pause_bangumi_download(self, event: AstrMessageEvent):
@@ -545,10 +606,14 @@ class ParserPlugin(Star):
             return
         progress = job[0]
         if progress.sending:
-            yield event.plain_result("本集已下载完成，正在发送到 QQ")
+            yield event.plain_result(progress.summary())
+            return
+        if progress.encoding_duration:
+            yield event.plain_result(f"{progress.summary()}\n弹幕压制阶段无法暂停。")
             return
         await progress.pause()
-        yield event.plain_result(f"{progress.summary()}\n发送 /继续下载 恢复。")
+        prefix = command_prefix(self.cfg, event)
+        yield event.plain_result(f"{progress.summary()}\n发送 {prefix}继续下载 恢复。")
 
     @filter.command("继续下载")
     async def resume_bangumi_download(self, event: AstrMessageEvent):
@@ -565,11 +630,13 @@ class ParserPlugin(Star):
         yield event.plain_result(f"已继续下载{progress.title}")
 
     async def _send_requested_video(
-        self, event: AstrMessageEvent, part: BilibiliVideo, danmaku: bool,
+        self, event: AstrMessageEvent, part: BilibiliVideo, danmaku: bool, progress: DownloadProgress,
     ) -> None:
+        scope = current_download.set(progress)
         try:
             if danmaku:
-                await event.send(event.plain_result("正在压制弹幕，完成后会发在这里。"))
+                prefix = command_prefix(self.cfg, event)
+                await event.send(event.plain_result(f"正在准备弹幕版视频，发送 {prefix}下载进度 查看进度。"))
             result = await self.service.bilibili().requested_video(part, danmaku=danmaku)
             if not await self.sender.send_parse_result(event, result):
                 await event.send(event.plain_result("视频发送失败，请稍后重试。"))
@@ -581,6 +648,7 @@ class ParserPlugin(Star):
             )
             await event.send(event.plain_result("视频处理失败，请稍后重试。"))
         finally:
+            current_download.reset(scope)
             self.video_requests.pop((event.unified_msg_origin, part, danmaku), None)
 
     async def _handle_preview_reply(
@@ -609,15 +677,17 @@ class ParserPlugin(Star):
         if job in self.video_requests:
             await event.send(event.plain_result("这个版本正在处理，请稍候。"))
             return True
-        self.video_requests[job] = create_task(
-            self._send_requested_video(event, target, danmaku)
-        )
+        label = "弹幕版" if danmaku else "高清版"
+        progress = DownloadProgress(f"{target.bvid} P{target.page_index + 1} {label}")
+        progress.stage = "正在准备视频"
+        task = create_task(self._send_requested_video(event, target, danmaku, progress))
+        self.video_requests[job] = VideoRequest(event.get_sender_id(), progress, task)
         return True
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=maxsize)
     async def on_bangumi_reply(self, event: AstrMessageEvent) -> None:
         """Route quoted previews independently of group mention and link parsing rules."""
-        if not self._parser_allowed(event.unified_msg_origin):
+        if not self._parser_allowed(event):
             return
         if isinstance(event, AiocqhttpMessageEvent):
             chain = event.get_messages()
@@ -632,9 +702,12 @@ class ParserPlugin(Star):
                     return
         await self._handle_bangumi_reply(event, event.message_str)
 
-    def _parser_allowed(self, session_id: str) -> bool:
+    def _parser_allowed(self, event: AstrMessageEvent) -> bool:
         rules = self.cfg.rules
-        return (not rules.whitelist or session_id in rules.whitelist) and session_id not in rules.blacklist
+        scopes = {event.unified_msg_origin, self._parser_scope(event)}
+        if rules.whitelist and scopes.isdisjoint(rules.whitelist):
+            return False
+        return scopes.isdisjoint(rules.blacklist)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("扫码登录")
@@ -678,7 +751,7 @@ class ParserPlugin(Star):
     async def on_message(self, event: AstrMessageEvent) -> None:
         """监听消息，检测链接"""
         session_id = event.unified_msg_origin
-        if not self._parser_allowed(session_id):
+        if not self._parser_allowed(event):
             return
         rules = self.cfg.rules
 
@@ -795,6 +868,8 @@ class ParserPlugin(Star):
             Numbered media candidates with URLs that can be passed to
             parse_media_url.
         """
+        if not self._parser_allowed(event):
+            return "Media parsing is disabled for this conversation."
         keyword = keyword.strip()
         if not keyword:
             return "Please provide a search keyword."
@@ -862,6 +937,8 @@ class ParserPlugin(Star):
         Returns:
             A status message describing the parse and send result.
         """
+        if not self._parser_allowed(event):
+            return "Media parsing is disabled for this conversation."
         try:
             result = await self.service.parse_url(url)
             sent = await self._send_chat_result(event, result)

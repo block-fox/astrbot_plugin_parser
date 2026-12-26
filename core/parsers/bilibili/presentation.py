@@ -116,7 +116,9 @@ def parse_comment(
             jump_titles[label] = title
         if _record(raw_info.get("extra")).get("is_word_search"):
             search_links.append(label)
-    location = str(_record(row.get("reply_control")).get("location") or "")
+    location = str(_record(row.get("reply_control")).get("location") or "").strip()
+    if location and not location.startswith("IP属地"):
+        location = f"IP属地：{location}"
     return BilibiliComment(
         name=str(member.get("uname") or "B站用户"),
         message=str(content.get("message") or ""),
@@ -143,7 +145,7 @@ def parse_comment(
         links=tuple(label for label in jump_url if label),
         link_titles=jump_titles,
         search_links=tuple(search_links),
-        is_uploader=bool(owner_id and owner_id == _number(member.get("mid"))),
+        is_uploader=bool(owner_id and owner_id == _number(member.get("mid") or row.get("mid"))),
         replies=[
             parse_comment(reply, downloader, child=True, owner_id=owner_id)
             for reply in (row.get("replies") or ())[:3] if isinstance(reply, dict)

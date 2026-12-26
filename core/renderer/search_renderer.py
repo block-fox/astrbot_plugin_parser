@@ -188,7 +188,7 @@ class SearchCandidateRenderer:
             return value + "…"
 
         draw.text((19, 10), fit(selection.title, heading, image.width - 38), font=heading, fill="#18191c")
-        draw.text((20, 53), f"共 {len(episodes)} 集 · 回复编号切换剧集", font=small, fill="#61666d")
+        draw.text((20, 53), f"共 {len(episodes)} 集，回复编号切换剧集", font=small, fill="#61666d")
         size = (152, 86)
         mask = Image.new("L", size)
         ImageDraw.Draw(mask).rounded_rectangle((0, 0, 151, 85), radius=7, fill=255)
@@ -211,7 +211,7 @@ class SearchCandidateRenderer:
                 draw.text((right - badge_width + 7, y + 7), badge, font=small, fill="white")
             current = episode.id == selection.episode.id
             color = "#00a1d6" if current else "#18191c"
-            prefix = f"{index + 1:02d}  ·  {episode.label}"
+            prefix = f"{index + 1:02d}   {episode.label}"
             draw.text((x + 167, y + 8), fit(prefix, label, column_width - 210), font=label, fill=color)
             title = episode.title or selection.title
             draw.text((x + 167, y + 44), fit(title, label, column_width - 210), font=label, fill=color)

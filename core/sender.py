@@ -1,7 +1,7 @@
 """Deliver parsed results to chat."""
 
 import base64
-from asyncio import create_task, gather
+from asyncio import create_task, gather, sleep
 from contextlib import aclosing
 from itertools import groupby
 from pathlib import Path
@@ -33,7 +33,7 @@ from astrbot.core.platform.sources.qqofficial.qqofficial_message_event import (
     QQOfficialMessageEvent,
 )
 
-from .config import PluginConfig
+from .config import PluginConfig, command_prefix
 from .downloaders.progress import current_download
 from .exception import (
     DownloadLimitException,
@@ -345,6 +345,13 @@ class MessageSender:
 
         return segs
 
+    def _append_group_hint(self, event: AiocqhttpMessageEvent, nodes: list[Node]) -> None:
+        if not getattr(event, "unified_msg_origin", None) or event.is_private_chat():
+            return
+        prefix = command_prefix(self.cfg, event)
+        hint = f"群主、群管理员或机器人管理员可发送 {prefix}关闭解析 或 {prefix}开启解析，切换本群解析。"
+        nodes.append(Node(uin=event.get_self_id(), name="本群解析", content=[Plain(hint)]))
+
     def _merge_chains_if_needed(
         self,
         event: AstrMessageEvent,
@@ -383,6 +390,7 @@ class MessageSender:
 
             self_id = event.get_self_id()
             nodes = [Node(uin=self_id, name=node_name, content=chain) for chain in run]
+            self._append_group_hint(event, nodes)
             merged.append([Nodes(nodes)])
         return merged
 
@@ -420,7 +428,7 @@ class MessageSender:
             return details.text_sections(result, self.cfg.timezone)
         author = result.author.name if result.author else ""
         timestamp = result.formatted_datetime()
-        byline = " · ".join(filter(None, (author, timestamp)))
+        byline = "  ".join(filter(None, (author, timestamp)))
         text = "\n\n".join(
             filter(None, (result.title, byline, result.text, result.extra_info))
         )
@@ -444,15 +452,21 @@ class MessageSender:
                 "Bilibili video preparation took %.2fs (%s)",
                 monotonic() - started, group.label or "video",
             )
+            if result.send_video_directly:
+                return [[segment] for segment in segments if isinstance(segment, Video)]
             return self._video_chains(group, segments)
 
         video_tasks = [create_task(prepare(group)) for group in videos]
         try:
-            if progress := current_download.get():
-                await gather(*video_tasks)
-                await progress.wait()
-                progress.sending = True
-                progress.stage = "已下载，正在发送到 QQ"
+            if result.send_video_directly:
+                batches = await gather(*video_tasks)
+                if not batches or not all(batches):
+                    return False
+                if progress := current_download.get():
+                    await progress.wait()
+                    progress.sending = True
+                    progress.stage = "已下载，正在发送到 QQ"
+                return await self._send_chains(event, [chain for batch in batches for chain in batch])
             preview_segments = await self._build_segments(
                 result,
                 preview.contents,
@@ -546,6 +560,7 @@ class MessageSender:
                             content=list(segments),
                         )
                     )
+        self._append_group_hint(event, nodes)
         started = monotonic()
         try:
             target = result.bangumi or (result.bilibili.video if result.bilibili else None)
@@ -617,12 +632,26 @@ class MessageSender:
     ) -> bool:
         all_sent = True
         for chain in chains:
-            try:
-                await event.send(event.chain_result(chain))
-            except Exception as exc:
-                seg_meta = self._collect_seg_meta(chain)
-                logger.error(f"Failed to send parser result: {exc}, segments={seg_meta}")
-                all_sent = False
+            retries = 0
+            if len(chain) == 1 and isinstance(chain[0], Video):
+                setting = getattr(self.cfg.send, "video_retry_times", None)
+                retries = max(0, 3 if setting is None else setting)
+            for attempt in range(retries + 1):
+                try:
+                    # Serialize on every attempt to renew the OneBot media URL.
+                    await event.send(event.chain_result(chain))
+                    break
+                except Exception as exc:
+                    logger.warning(
+                        "Parser send attempt %s/%s failed (%s), segments=%s",
+                        attempt + 1, retries + 1, type(exc).__name__, self._collect_seg_meta(chain),
+                    )
+                    if attempt == retries:
+                        all_sent = False
+                        break
+                    if progress := current_download.get():
+                        progress.stage = f"正在重试发送视频（{attempt + 1}/{retries}）"
+                    await sleep(min(2 ** attempt, 8))
         return all_sent
 
     async def send_parse_result(
@@ -646,7 +675,7 @@ class MessageSender:
             media_base_url = (self.cfg.send.onebot_media_base_url or "").strip().rstrip(
                 "/"
             )
-        if groups[0].copy_card_text or result.merge_video_messages:
+        if result.send_video_directly or groups[0].copy_card_text or result.merge_video_messages:
             return await self._send_preview_and_videos(
                 event, result, groups, media_base_url
             )

@@ -49,7 +49,7 @@ async def test_search_videos_normalizes_results(response, http_session):
     assert item.item_id == "BV1xx411c7mD"
     assert item.title == "Parser & video"
     assert item.url == "https://www.bilibili.com/video/BV1xx411c7mD"
-    assert item.subtitle == "Example creator · 3:21 · 1.2万播放"
+    assert item.subtitle == "Example creator  3:21  1.2万播放"
     assert item.thumbnail == "https://i.example/cover.jpg"
     assert item.author == "Example creator"
     assert item.duration == "3:21"

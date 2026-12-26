@@ -59,6 +59,8 @@ class ParserService:
         )
         self._cookie_checks: dict[str, tuple[bytes, str]] = {}
         self._parsers: dict[str, BaseParser] = {}
+        limit = getattr(config.rules, "parse_concurrency", None)
+        self._parse_slots = asyncio.Semaphore(max(1, limit if limit is not None else 2))
         self._media_slots = asyncio.Semaphore(8)
         self._media_tasks: set[asyncio.Task[MediaUpdate]] = set()
 
@@ -161,13 +163,14 @@ class ParserService:
                 keyword, match = parser.search_url(url)
             except ParseException as exc:
                 raise UnsupportedLinkError(str(exc)) from exc
+        else:
+            matched = self._match_text(url)
+            if matched is None:
+                raise UnsupportedLinkError(f"未匹配到支持的解析器: {url}")
+            keyword, match = matched
+            parser = self._parser_map[keyword]
+        async with self._parse_slots:
             return await parser.parse(keyword, match)
-
-        matched = self._match_text(url)
-        if matched is None:
-            raise UnsupportedLinkError(f"未匹配到支持的解析器: {url}")
-        keyword, match = matched
-        return await self._parser_map[keyword].parse(keyword, match)
 
     async def load_media(
         self,
@@ -315,18 +318,17 @@ class ParserService:
             if not link_claimed:
                 logger.warning(f"[parser] Skipping duplicate link: {link}")
                 return None
-            result = await parse()
-            resource_id = self._get_resource_id(result)
-            resource_key = f"res:{resource_id}"
-            with self._debouncer.claim(session_id, resource_key) as resource_claimed:
-                if not resource_claimed:
-                    logger.warning(
-                        f"[parser] Skipping duplicate resource: {resource_id}"
-                    )
-                    return None
-                if send_result is not None and not await send_result(result):
-                    return None
-                self._debouncer.record(session_id, link_key, resource_key)
+            async with self._parse_slots:
+                result = await parse()
+                resource_id = self._get_resource_id(result)
+                resource_key = f"res:{resource_id}"
+                with self._debouncer.claim(session_id, resource_key) as resource_claimed:
+                    if not resource_claimed:
+                        logger.warning(f"[parser] Skipping duplicate resource: {resource_id}")
+                        return None
+                    if send_result is not None and not await send_result(result):
+                        return None
+                    self._debouncer.record(session_id, link_key, resource_key)
         return result
 
     def enabled_platforms(self) -> list[Platform]:

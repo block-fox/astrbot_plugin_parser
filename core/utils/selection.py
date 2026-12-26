@@ -6,6 +6,11 @@ from collections.abc import Awaitable, Callable
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.utils.session_waiter import USER_SESSIONS, SessionFilter
 
+_MANAGEMENT_COMMANDS = {
+    "开启解析", "关闭解析", "开启本群解析", "关闭本群解析",
+    "下载进度", "暂停下载", "继续下载",
+}
+
 
 class SearchSelectionFilter(SessionFilter):
     """Route replies to the sender and conversation that requested a search."""
@@ -21,6 +26,7 @@ class SearchSelectionFilter(SessionFilter):
             self.active
             and event.unified_msg_origin == self.session_id
             and event.get_sender_id() == self.sender_id
+            and event.message_str.strip() not in _MANAGEMENT_COMMANDS
         ):
             return f"parser-search:{self.session_id}:{self.selection_id}"
         return f"parser-search-inactive:{self.selection_id}"

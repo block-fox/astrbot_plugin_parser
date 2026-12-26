@@ -53,7 +53,10 @@ async def test_numbered_selection_claims_before_stopping_waiter(monkeypatch):
         send_parse_result=AsyncMock(side_effect=send_result),
     )
     plugin.sender = sender
-    plugin.cfg = Mock(spec=parser_main.PluginConfig, search=SimpleNamespace(timeout=60))
+    plugin.cfg = Mock(
+        spec=parser_main.PluginConfig, search=SimpleNamespace(timeout=60),
+        rules=SimpleNamespace(whitelist=[], blacklist=[]),
+    )
 
     def session_waiter(timeout):
         def decorate(handler):

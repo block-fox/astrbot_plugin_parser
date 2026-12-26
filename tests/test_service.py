@@ -27,6 +27,32 @@ from data.plugins.astrbot_plugin_parser.core.utils import debounce
 
 
 @pytest.mark.asyncio
+async def test_parse_limit_is_shared_by_link_messages_and_explicit_requests(make_parser_config):
+    config = make_parser_config("example")
+    config.rules.parse_concurrency = 1
+    service = ParserService(config)
+    service._key_patterns = [("example", re.compile(r"example/\d+"))]
+    result = ParseResult(Platform("example", "Example"), title="Example")
+    parse = AsyncMock(return_value=result)
+    service._parser_map["example"] = Mock(parse=parse)
+    sending = asyncio.Event()
+
+    async def hold_preview(result):
+        sending.set()
+        await asyncio.Event().wait()
+
+    first = asyncio.create_task(service.parse_message("example/1", "room", send_result=hold_preview))
+    await asyncio.wait_for(sending.wait(), 3)
+    next_parse = asyncio.create_task(service.parse_url("example/2"))
+    await asyncio.sleep(0)
+    assert parse.await_count == 1
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert await asyncio.wait_for(next_parse, 3) is result
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [TimeoutError, asyncio.CancelledError])
 async def test_link_debounce_only_records_success(
     make_parser_config, monkeypatch, failure

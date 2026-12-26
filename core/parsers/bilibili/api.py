@@ -72,7 +72,7 @@ class BilibiliApiClient:
                         url=str(
                             row.get("arcurl") or f"{WEB_BASE_URL}/video/{video_id}"
                         ),
-                        subtitle=" · ".join(
+                        subtitle="  ".join(
                             value
                             for value in (
                                 str(row.get("author") or ""),
@@ -112,7 +112,7 @@ class BilibiliApiClient:
                 title=self._plain_text(row.get("title")),
                 url=f"{WEB_BASE_URL}/bangumi/play/ss{season_id}",
                 thumbnail=cover,
-                author=f"{category}  ·  {score} 分" if score is not None else category,
+                author=f"{category}  {score} 分" if score is not None else category,
             )
         return list(results.values())[:count]
 

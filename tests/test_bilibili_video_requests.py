@@ -1,8 +1,8 @@
 """Verify the OneBot forward, quote routing, and deferred Bilibili media."""
 
-from asyncio import gather
+from asyncio import Event, gather, wait_for
 from dataclasses import replace
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -11,6 +11,8 @@ from astrbot.core.message.components import Plain, Reply, Video
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
 from bilibili_api.video import VideoQuality
 from data.plugins.astrbot_plugin_parser.core import sender as delivery
+from data.plugins.astrbot_plugin_parser.core.config import PluginConfig
+from data.plugins.astrbot_plugin_parser.core.downloaders.progress import current_download
 from data.plugins.astrbot_plugin_parser.core.exception import DownloadException, SizeLimitException
 from data.plugins.astrbot_plugin_parser.core.models import (
     MediaSource,
@@ -45,6 +47,7 @@ def setup_chat(make_parser_config):
     cfg.rules.whitelist = []
     cfg.rules.blacklist = []
     cfg.rules.require_at_in_group = True
+    cfg.context = SimpleNamespace(get_config=lambda origin: {"wake_prefix": ["-", "惠惠"]})
     cfg.send.show_download_fail_tip = True
     service = ParserService(cfg)
     parser = BilibiliParser(cfg)
@@ -61,6 +64,8 @@ def setup_chat(make_parser_config):
     event.get_self_id.return_value = "101"
     event.get_group_id.return_value = "100"
     event.get_sender_id.return_value = "102"
+    event.get_extra.return_value = None
+    event.is_admin.return_value = False
     event.is_private_chat.return_value = False
     event.bot = Mock(call_action=AsyncMock(return_value={"message_id": -4}))
     event.plain_result.side_effect = lambda s: s
@@ -92,11 +97,12 @@ async def test_chat_uses_one_720p_video_and_routes_exact_quote(setup_chat, monke
     assert event.bot.call_action.await_args.args == ("send_group_forward_msg",)
     messages = event.bot.call_action.await_args.kwargs["messages"]
     nodes = [m["data"]["content"][0] for m in messages]
-    assert [n["type"] for n in nodes] == ["node", "video", "text"]
+    assert [n["type"] for n in nodes] == ["node", "video", "text", "text"]
     assert (
-        nodes[-1]["data"]["text"]
+        nodes[-2]["data"]["text"]
         == "需要更高清的视频，引用这条消息回复1，需要有弹幕的回复2（不需要@机器人）"
     )
+    assert "-开启解析" in nodes[-1]["data"]["text"] and "-关闭解析" in nodes[-1]["data"]["text"]
     assert len(result.video_contents) == 2
     plugin.sender.send_parse_result = AsyncMock(return_value=True)
     event.message_str = "2"
@@ -114,11 +120,11 @@ async def test_chat_uses_one_720p_video_and_routes_exact_quote(setup_chat, monke
     plugin.sender.previews[(event.unified_msg_origin, "6")] = (float("inf"), replace(PART, cid=456))
     await plugin.on_bangumi_reply(event)
     await plugin.on_bangumi_reply(event)
-    await gather(*plugin.video_requests.values())
+    await gather(*(request.task for request in plugin.video_requests.values()))
     parser.requested_video.assert_awaited_once_with(PART, danmaku=True)
     event.get_messages.return_value = [Reply(id=-4), Plain("1")]
     await plugin.on_bangumi_reply(event)
-    await gather(*plugin.video_requests.values())
+    await gather(*(request.task for request in plugin.video_requests.values()))
     parser.requested_video.assert_awaited_with(PART, danmaku=False)
     plugin.sender.previews[(event.unified_msg_origin, "-4")] = (0, PART)
     await plugin.on_bangumi_reply(event)
@@ -246,3 +252,98 @@ async def test_rejected_video_node_keeps_quotable_chat_record(setup_chat, tmp_pa
     )
     assert plugin.sender.previews[(event.unified_msg_origin, "-25")][1] == PART
     assert event.send.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("retries", "failures", "attempts"), [(None, 3, 4), (1, 3, 2), (0, 1, 1)])
+async def test_requested_video_retry_only_resends_native_video(
+    setup_chat, monkeypatch, tmp_path, retries, failures, attempts
+):
+    plugin, parser, event = setup_chat
+    plugin.cfg.send.always_forward = True
+    plugin.cfg.send.video_retry_times = retries
+    path = tmp_path / "download.mp4"
+    path.write_bytes(b"video")
+    monkeypatch.setattr(delivery, "sleep", AsyncMock())
+    monkeypatch.setattr(delivery, "transcode_video_audio_to_lc", AsyncMock(return_value=path))
+    monkeypatch.setattr(parser, "_get_video", AsyncMock())
+    download = AsyncMock(return_value=(VideoStreams(("video",), quality=VideoQuality._1080P), path))
+    monkeypatch.setattr(parser, "_download_hd", download)
+    sent = []
+
+    async def send(message):
+        if isinstance(message, str):
+            sent.append(message)
+            return
+        video, = message.chain
+        assert isinstance(video, Video)
+        sent.append("video")
+        if len(sent) <= failures:
+            raise TimeoutError
+
+    event.send.side_effect = send
+    plugin.sender.previews[(event.unified_msg_origin, "5")] = (float("inf"), PART)
+    await plugin._handle_preview_reply(event, Reply(id=5), "1")
+    await gather(*(request.task for request in plugin.video_requests.values()))
+    download.assert_awaited_once()
+    assert sent[:attempts] == ["video"] * attempts
+    if failures >= attempts:
+        assert len(sent) == attempts + 1 and "发送失败" in sent[-1]
+    else:
+        assert len(sent) == attempts
+
+
+@pytest.mark.asyncio
+async def test_encoding_progress_is_scoped_to_requester(setup_chat, monkeypatch):
+    plugin, parser, event = setup_chat
+    started, finish = Event(), Event()
+
+    async def encode(*args, **kwargs):
+        progress = current_download.get()
+        progress.stage = "正在压制弹幕"
+        progress.encoding_duration = 200
+        progress.encoded_seconds = 85
+        started.set()
+        await finish.wait()
+
+    monkeypatch.setattr(parser, "requested_video", encode)
+    plugin.sender.send_parse_result = AsyncMock(return_value=True)
+    plugin.sender.previews[(event.unified_msg_origin, "5")] = (float("inf"), PART)
+    await plugin._handle_preview_reply(event, Reply(id=5), "2")
+    try:
+        await wait_for(started.wait(), 3)
+        assert "-下载进度" in event.send.await_args.args[0]
+        assert "42.5%" in await anext(plugin.bangumi_download_progress(event))
+        event.get_sender_id.return_value = "103"
+        assert "42.5%" not in await anext(plugin.bangumi_download_progress(event))
+    finally:
+        finish.set()
+        await gather(*(request.task for request in plugin.video_requests.values()))
+    assert not plugin.video_requests
+
+
+@pytest.mark.asyncio
+async def test_group_switch_checks_role_and_applies_to_whole_group(setup_chat):
+    plugin, _, event = setup_chat
+    plugin.cfg.set_parser_enabled = MethodType(PluginConfig.set_parser_enabled, plugin.cfg)
+    event.unified_msg_origin = "onebot:Group:102_100"
+    sender = {"role": "member"}
+    event.message_obj = SimpleNamespace(raw_message={"sender": sender})
+    assert "仅群主" in await anext(plugin.close_parser(event))
+    plugin.cfg.save_config.assert_not_called()
+    sender["role"] = "admin"
+    assert "-开启解析" in await anext(plugin.close_parser(event))
+    event.unified_msg_origin = "onebot:Group:103_100"
+    assert not plugin._parser_allowed(event)
+    event.get_group_id.return_value = "200"
+    event.unified_msg_origin = "onebot:Group:103_200"
+    assert plugin._parser_allowed(event)
+    event.get_group_id.return_value = "100"
+    event.unified_msg_origin = "onebot:Group:103_100"
+    sender["role"] = "owner"
+    assert "已开启" in await anext(plugin.open_parser(event))
+    assert plugin._parser_allowed(event)
+    sender["role"] = "member"
+    event.is_admin.return_value = True
+    assert "已关闭" in await anext(plugin.close_parser(event))
+    assert plugin.cfg.save_config.call_count == 3

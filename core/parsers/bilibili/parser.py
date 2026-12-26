@@ -167,7 +167,7 @@ class BilibiliParser(BaseParser):
         )
         self._resources.push_async_callback(self.downloader.close)
         self.bangumi = Bangumi(self)
-        self.danmaku = DanmakuRenderer()
+        self.danmaku = DanmakuRenderer(getattr(config.rules, "danmaku_concurrency", None) or 1)
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
@@ -471,7 +471,7 @@ class BilibiliParser(BaseParser):
                 SendGroup(render_card=False),
                 SendGroup(contents=[content], label=label),
             ],
-            merge_video_messages=True,
+            send_video_directly=True,
         )
 
     async def _download_hd(

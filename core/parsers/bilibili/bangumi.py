@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
 from aiohttp import ClientError, ClientTimeout
+from bilibili_api.comment import CommentResourceType, OrderType, get_comments_lazy
 from bilibili_api.video import Video, VideoQuality
 
 from ...downloaders import AiohttpDownloader
@@ -143,12 +144,12 @@ class Bangumi:
         overview = BangumiOverview(
             title=title,
             poster=self._cover(season_cover),
-            audience=" · ".join(filter(None, (
+            audience="  ".join(filter(None, (
                 _count(stats["views"], "播放") if "views" in stats else "",
                 _count(stats["danmakus"], "弹幕") if "danmakus" in stats else "",
                 str(stats.get("follow_text") or ""),
             ))),
-            release=" · ".join(filter(None, (
+            release="  ".join(filter(None, (
                 " / ".join(details.tags), published if published.isdecimal() else "",
                 latest.replace(",", "，"),
             ))),
@@ -173,7 +174,7 @@ class Bangumi:
             if uploader.get("uname") else None
         )
         selection = BangumiSelection(title, episode, episodes) if episode is not None else None
-        episode_title = " · ".join(filter(None, (title, episode.label, episode.title))) if episode else title
+        episode_title = "  ".join(filter(None, (title, episode.label, episode.title))) if episode else title
         return self.parser.result(
             url=episode.url if episode else url,
             title=episode_title,
@@ -232,7 +233,9 @@ class Bangumi:
         comment_count = page.get("acount", cursor.get("all_count"))
         if comment_count is not None:
             details.comment_count = _number(comment_count)
-        owner_id = _number(_record(data.get("up_info")).get("mid"))
+        owner_id = _number(_record(comments.get("upper")).get("mid")) or _number(
+            _record(data.get("up_info")).get("mid")
+        )
         details.comments = hot_comments(comments, self.parser.downloader, owner_id)
         return details
 
@@ -248,6 +251,14 @@ class Bangumi:
         return _record(_record(view.get("data")).get("stat"))
 
     async def _comments(self, episode: BangumiEpisode) -> dict:
+        # The legacy endpoint often omits reply_control.location, including on replies.
+        comments = await _optional(get_comments_lazy(
+            episode.aid, CommentResourceType.VIDEO, order=OrderType.LIKE,
+            credential=await self.parser.login.credential,
+        ))
+        top = _record(comments.get("top"))
+        if comments.get("replies") or comments.get("top_replies") or top.get("upper") or top.get("rpid"):
+            return comments
         base = {"oid": episode.aid, "type": 1}
         response = await _optional(self._get(
             "/x/v2/reply", episode.url, params={**base, "sort": 2, "pn": 1, "ps": 3},
@@ -334,7 +345,7 @@ class Bangumi:
                     SendGroup(render_card=False),
                     SendGroup(contents=[video], label=f"{label}（{option.label}）"),
                 ],
-                merge_video_messages=True,
+                send_video_directly=True,
                 media_max_size=self.max_size,
             )
         async with self._download_slots:

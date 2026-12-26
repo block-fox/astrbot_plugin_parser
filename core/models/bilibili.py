@@ -105,7 +105,7 @@ class BangumiOverview:
             self.title, self.audience, self.release,
             f"声优  {_excerpt(self.cast)}" if self.cast else "",
             f"简介  {_excerpt(self.synopsis)}" if self.synopsis else "",
-            " · ".join(filter(None, (
+            "  ".join(filter(None, (
                 f"评分 {self.score} 分" if self.score else "", self.rating_count,
             ))),
         )))
@@ -203,19 +203,20 @@ class BilibiliComment:
             identity.append(" ".join(filter(None, (self.card_name, self.card_number))))
         if any(layer.badge or (layer.kind == "icon" and layer.image) for layer in self.avatar_layers):
             identity.append("大会员")
-        details = " · ".join(filter(None, (
+        details = "  ".join(filter(None, (
             format_bilibili_time(self.timestamp, zone),
             self.location,
             f"{self.likes:,} 赞",
         )))
-        lines = [" · ".join(identity), _excerpt(self.message, 160 if child else 320)]
+        lines = ["  ".join(identity), _excerpt(self.message, 160 if child else 320)]
         lines.extend(f"评论图片 {picture.url}" for picture in self.pictures)
         lines.append(details)
         return lines
 
 
-def format_bilibili_time(timestamp: int | None, zone: tzinfo) -> str:
-    return datetime.fromtimestamp(timestamp, zone).strftime("%Y-%m-%d %H:%M:%S") if timestamp else ""
+def format_bilibili_time(timestamp: int | None, zone: tzinfo, *, seconds: bool = True) -> str:
+    pattern = "%Y-%m-%d %H:%M:%S" if seconds else "%Y-%m-%d %H:%M"
+    return datetime.fromtimestamp(timestamp, zone).strftime(pattern) if timestamp else ""
 
 
 @dataclass(slots=True)
@@ -259,10 +260,10 @@ class BilibiliDetails:
             for part in _paragraphs([line for line in lines if line]):
                 sections.append((label, part))
 
-        metadata = " · ".join(self.metadata(result.timestamp, zone))
+        metadata = "  ".join(self.metadata(result.timestamp, zone))
         actions = (
-            f"点赞 {self.likes:,} · 投币 {self.coins:,} · "
-            f"收藏 {self.favorites:,} · 转发 {self.shares:,} · 评论 {self.comment_count:,}"
+            f"点赞 {self.likes:,}  投币 {self.coins:,}  "
+            f"收藏 {self.favorites:,}  转发 {self.shares:,}  评论 {self.comment_count:,}"
         )
         add("解析文本", result.url, result.title, metadata, actions)
         if author := result.author:
@@ -273,7 +274,7 @@ class BilibiliDetails:
         else:
             add("视频简介", _excerpt(result.text.removeprefix("简介 ")))
             if self.tags:
-                add("标签", " · ".join(self.tags))
+                add("标签", "  ".join(self.tags))
         add("AI 总结", result.extra_info)
         for index, entry in enumerate(self.comments, 1):
             label = f"评论 {index}"

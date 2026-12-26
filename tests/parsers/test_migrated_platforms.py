@@ -571,7 +571,7 @@ async def test_bilibili_episode_returns_introduction(make_parser, http, response
         )
     ]
     result = await parser.parse(*parser.search_url(url))
-    assert result.title == "Season · Episode"
+    assert result.title == "Season  Episode"
     assert result.text == "Synopsis"
     assert result.bangumi.episode.id == 812
     assert not result.video_contents
@@ -597,8 +597,16 @@ async def test_bilibili_episode_uses_episode_stats_and_season_audience(make_pars
 
     monkeypatch.setattr(parser.bangumi, "_get", get)
     monkeypatch.setattr("data.plugins.astrbot_plugin_parser.core.parsers.bilibili.bangumi.fetch_danmaku", AsyncMock(return_value=[]))
+    comments = AsyncMock(return_value={"replies": [{
+        "reply_control": {"location": "IP属地：广西"},
+        "replies": [{"reply_control": {"location": "IP属地：浙江"}}],
+    }]})
+    monkeypatch.setattr("data.plugins.astrbot_plugin_parser.core.parsers.bilibili.bangumi.get_comments_lazy", comments)
     result = await parser.bangumi.preview("ep", 812)
     details = result.bilibili
+    assert comments.await_args.args[0] == 21
+    assert details.comments[0].location == "IP属地：广西"
+    assert details.comments[0].replies[0].location == "IP属地：浙江"
     assert (details.views, details.danmaku, details.likes) == (623, 42, 78)
     assert details.bangumi_overview.audience.startswith("5.5 万播放")
 

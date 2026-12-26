@@ -103,6 +103,7 @@ class ParseResult:
     merge_video_messages: bool = False
     bangumi: BangumiSelection | None = None
     media_max_size: int | None = None
+    send_video_directly: bool = False
 
     def iter_media_sources(self) -> Iterator[MediaSource]:
         """Yield sources from the post, its attachments, and any repost."""
@@ -215,5 +216,6 @@ class ParseResultKwargs(TypedDict, total=False):
     repost: ParseResult | None
     bilibili: BilibiliDetails | None
     merge_video_messages: bool
+    send_video_directly: bool
     bangumi: BangumiSelection | None
     media_max_size: int | None

@@ -1,4 +1,4 @@
-"""Track and pause an individual episode download."""
+"""Track a requested video's download, encoding and delivery."""
 
 from asyncio import Event
 from contextlib import asynccontextmanager
@@ -26,6 +26,8 @@ class DownloadProgress:
         self._responses: set[ClientResponse] = set()
         self.generation = 0
         self.sending = False
+        self.encoding_duration = 0.0
+        self.encoded_seconds = 0.0
 
     @property
     def paused(self) -> bool:
@@ -62,7 +64,11 @@ class DownloadProgress:
     def summary(self) -> str:
         status = "已暂停" if self.paused else self.stage
         progress = ""
-        if self.tracks and not self.sending:
+        if self.encoding_duration and not self.sending:
+            elapsed = min(self.encoded_seconds, self.encoding_duration)
+            percent = min(99.9, elapsed * 100 / self.encoding_duration)
+            progress = f"\n已压制 {elapsed:.1f} / {self.encoding_duration:.1f} 秒（{percent:.1f}%）"
+        elif self.tracks and not self.sending:
             received = sum(track.received for track in self.tracks.values())
             total = sum(track.total or 0 for track in self.tracks.values())
             mib = 1024 * 1024

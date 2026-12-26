@@ -336,7 +336,7 @@ class BilibiliCard:
         if overview.extras:
             self.room(292)
             self.y += 26
-            self.label(MARGIN, self.y, self.fit(" · ".join(overview.sections), 24, MAIN - MARGIN), 24, GRAY)
+            self.label(MARGIN, self.y, self.fit("　".join(overview.sections), 24, MAIN - MARGIN), 24, GRAY)
             self.y += 46
             for index, (label, title, cover) in enumerate(overview.extras):
                 x = MARGIN + index * 275
@@ -383,7 +383,7 @@ class BilibiliCard:
                     self.label(x, self.y + 38, self.fit(video.title[len(first)-1:], 25, RIGHT - x), 25)
                 else:
                     self.label(x, self.y + 2, first, 25)
-                meta = f"{_count(video.views)} 播放 · {_count(video.danmaku)} 弹幕"
+                meta = f"{_count(video.views)} 播放   {_count(video.danmaku)} 弹幕"
                 self.label(x, self.y + 84, self.fit(meta, 21, RIGHT - x), 21, MUTED)
                 self.y += 140
 
@@ -462,7 +462,7 @@ class BilibiliCard:
             height = max(h for _, _, h in row)
             if self.y + height + 146 > PAGE_HEIGHT - MARGIN:
                 self.room(height + 146)
-                self.label(left, self.y, self.fit(name + " · 评论配图", 25, RIGHT - left), 25, GRAY)
+                self.label(left, self.y, self.fit(name + " 的评论配图", 25, RIGHT - left), 25, GRAY)
                 self.y += 48
             x = left
             for path, w, h in row:
@@ -476,7 +476,7 @@ class BilibiliCard:
         while top < height:
             if PAGE_HEIGHT - self.y - MARGIN < 800:
                 self.room(800)
-                self.label(left, self.y, self.fit(name + " · 评论配图", 25, RIGHT - left), 25, GRAY)
+                self.label(left, self.y, self.fit(name + " 的评论配图", 25, RIGHT - left), 25, GRAY)
                 self.y += 48
             space = PAGE_HEIGHT - self.y - MARGIN - 146
             stop = min(height, top + int(space * width / target))
@@ -495,28 +495,37 @@ class BilibiliCard:
         cursor = left + self.width(name, 26) + 12
         self.icon(f"level_{entry.level}", cursor, self.y - 8, 60)
         cursor += 56
-        for shown, badge, color in ((entry.is_uploader, "UP", PINK), (entry.pinned, "置顶", BLUE)):
-            if shown:
-                badge_width = self.width(badge, 20) + 18
-                self.box(cursor, self.y + 5, badge_width, 32, color, 6)
-                self.label(cursor + 9, self.y + 11, badge, 20, "white", bold=True)
-                cursor += badge_width + 12
+        if entry.is_uploader:
+            cursor += 6
+            self.box(cursor, self.y + 10, 36, 23, PINK, 4)
+            self.label(cursor + (36 - self.width("UP", 21)) // 2, self.y + 11, "UP", 21, "white")
+            cursor += 36
         if not child and (card := self.path(entry.card)):
             self.picture(card, RIGHT - 220, self.y - 15, 78, 72, crop_alpha=True)
             if entry.card_number:
                 self.label(RIGHT - 130, self.y + 8, self.fit(entry.card_number, 20, 130), 20, _color(entry.card_color, MUTED))
         self.y += 8 if child else 57
-        self.flow(entry.message, left, RIGHT, 28 if child else 31, start=cursor + 12 if child else left,
+        start = cursor + 22 if child else left
+        if entry.pinned:
+            # The outlined badge occupies only the first line of the comment body.
+            self.box(start, self.y - 3, 64, 38, PINK, 5)
+            self.box(start + 2, self.y - 1, 60, 34, "white", 3)
+            self.label(start + 8, self.y + 4, "置顶", 24, PINK)
+            start += 74
+        self.flow(entry.message, left, RIGHT, 28 if child else 31, start=start,
                   links=entry.links, link_titles=entry.link_titles, search_links=entry.search_links,
                   emotes=entry.emotes)
-        if child and not entry.message:
+        if (child or entry.pinned) and not entry.message:
             self.y += 54
         self.y += 8
         self.gallery(entry.pictures, left, entry.name)
         self.room(62)
-        meta = "  ·  ".join(filter(None, (format_bilibili_time(entry.timestamp, self.zone), entry.location)))
-        self.label(left, self.y + 4, meta, 23, MUTED)
-        like_x = left + self.width(meta, 23) + (18 if meta else 0)
+        like_x = left
+        time = format_bilibili_time(entry.timestamp, self.zone, seconds=False)
+        for value in (time, entry.location):
+            if value:
+                self.label(like_x, self.y + 4, value, 23, MUTED)
+                like_x += self.width(value, 23) + 30
         self.icon("comment-like", like_x, self.y, 32, MUTED)
         self.label(like_x + 42, self.y + 4, _count(entry.likes), 23, MUTED)
         self.y += 62

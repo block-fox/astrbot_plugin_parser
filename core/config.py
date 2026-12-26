@@ -189,6 +189,8 @@ class ParserConfig(ConfigNodeContainer):
 class ParseRules(ConfigNode):
     """Configure when parsing runs and which media it accepts."""
 
+    parse_concurrency: int
+    danmaku_concurrency: int
     whitelist: list[str]
     blacklist: list[str]
 
@@ -213,6 +215,7 @@ class SearchConfig(ConfigNode):
 class SendConfig(ConfigNode):
     """Configure how parsed media is sent to chat."""
 
+    video_retry_times: int
     render_card: bool
     forward_threshold: int
     always_forward: bool
@@ -318,12 +321,30 @@ class PluginConfig(ConfigNode):
             logger.error(f"template loaded failed: {e}")
             return []
 
-    def add_blacklist(self, umo: str):
-        if umo not in self.rules.blacklist:
-            self.rules.blacklist.append(umo)
+    def set_parser_enabled(self, umo: str, enabled: bool) -> None:
+        previous = self.rules.blacklist
+        currently_enabled = umo not in previous
+        if enabled == currently_enabled:
+            return
+        self.rules.blacklist = (
+            [key for key in previous if key != umo] if enabled else [*previous, umo]
+        )
+        try:
             self.save_config()
+        except Exception:
+            self.rules.blacklist = previous
+            raise
 
-    def remove_blacklist(self, umo: str):
-        if umo in self.rules.blacklist:
-            self.rules.blacklist.remove(umo)
-            self.save_config()
+
+def command_prefix(config: PluginConfig, event) -> str:
+    """Use the active AstrBot profile, including per-conversation overrides."""
+    context = getattr(config, "context", None)
+    if context is None:
+        return "/"
+    prefixes = context.get_config(event.unified_msg_origin).get("wake_prefix", ["/"]) or []
+    if isinstance(prefixes, str):
+        return prefixes
+    consumed = event.get_extra("_consumed_wake_prefix")
+    if consumed and consumed in prefixes:
+        return consumed
+    return next((value for value in prefixes if value), "")

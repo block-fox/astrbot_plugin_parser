@@ -37,6 +37,20 @@
         "description": "解析规则",
         "type": "object",
         "items": {
+            "parse_concurrency": {
+                "description": "同时解析任务数",
+                "hint": "聊天链接和解析接口共用，超出后排队。",
+                "type": "int",
+                "slider": {"min": 1, "max": 16, "step": 1},
+                "default": 2
+            },
+            "danmaku_concurrency": {
+                "description": "同时压制弹幕任务数",
+                "hint": "B 站视频和番剧共用，每个任务会运行一个 FFmpeg 进程。",
+                "type": "int",
+                "slider": {"min": 1, "max": 8, "step": 1},
+                "default": 1
+            },
             "whitelist": {
                 "description": "解析白名单",
                 "hint": "填写会话 ID。白名单非空时，只有在白名单内且未被黑名单禁用的会话可以触发自动解析。留空表示不限制",
@@ -46,7 +60,7 @@
             },
             "blacklist": {
                 "description": "解析黑名单",
-                "hint": "填写会话ID, 黑名单会话发的链接不会触发解析。可在会话中使用命令 “开启解析” 和 “关闭解析” 来快捷设置",
+                "hint": "填写会话 ID。群主、群管理员和机器人管理员可使用开启解析和关闭解析命令管理本群。",
                 "type": "list",
                 "default": [],
                 "_special": "umo"
@@ -155,6 +169,13 @@
         "description": "发送配置",
         "type": "object",
         "items": {
+            "video_retry_times": {
+                "description": "视频发送失败最大重试次数",
+                "hint": "单独发送视频失败后重新发送同一文件。0 表示只发送一次。",
+                "type": "int",
+                "slider": {"min": 0, "max": 10, "step": 1},
+                "default": 3
+            },
             "render_card": {
                 "description": "渲染信息卡",
                 "hint": "开启后，会在解析内容前渲染并发送信息卡",
@@ -163,7 +184,7 @@
             },
             "always_forward": {
                 "description": "全部解析结果合并转发",
-                "hint": "在 OneBot 上将各平台的解析结果发为一条聊天记录。视频和文件使用独立节点，具体支持情况取决于 OneBot 客户端。",
+                "hint": "在 OneBot 上将各平台的解析结果发为一条聊天记录。单独申请的 B 站高清版、弹幕版及番剧下载完成后直接发送视频。",
                 "type": "bool",
                 "default": false
             },

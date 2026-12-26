@@ -7,6 +7,7 @@ from math import ceil, isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unicodedata import east_asian_width
+from weakref import WeakValueDictionary
 
 from bilibili_api.video import Video
 
@@ -101,6 +102,13 @@ async def _run(*args: str, cwd: Path, timeout: float) -> bytes:
         raise DownloadException("弹幕压制需要 FFmpeg 和 ffprobe。") from exc
     try:
         async with asyncio.timeout(timeout):
+            progress = current_download.get()
+            if progress and args[0] == "ffmpeg" and proc.stdout is not None:
+                async for line in proc.stdout:
+                    key, _, value = line.strip().partition(b"=")
+                    # Both fields are microseconds, including FFmpeg 4's out_time_ms.
+                    if key in (b"out_time_us", b"out_time_ms") and value.isdigit():
+                        progress.encoded_seconds = int(value) / 1_000_000
             output, _ = await proc.communicate()
     finally:
         if proc.returncode is None:
@@ -113,8 +121,9 @@ async def _run(*args: str, cwd: Path, timeout: float) -> bytes:
 
 
 class DanmakuRenderer:
-    def __init__(self):
-        self._slot = asyncio.Semaphore(1)
+    def __init__(self, concurrency: int = 1):
+        self._slot = asyncio.Semaphore(max(1, concurrency))
+        self._output_locks: WeakValueDictionary[Path, asyncio.Lock] = WeakValueDictionary()
 
     async def _write_timeline(self, video: Video, cid: int, folder: Path, source: Path) -> float:
         info = json.loads(
@@ -166,23 +175,33 @@ class DanmakuRenderer:
             raise DownloadException("无法获取本集或分 P 的弹幕编号。")
         source = source.resolve()
         target = source.with_name(f"{source.stem}-{cid}-danmaku.mp4")
-        async with self._slot:
+        progress = current_download.get()
+        if progress:
+            progress.begin_variant("等待压制弹幕")
+        lock = self._output_locks.setdefault(target, asyncio.Lock())
+        async with lock, self._slot:
             if target.is_file() and 0 < target.stat().st_size <= max_size:
+                if progress:
+                    progress.stage = "弹幕版已就绪，正在准备发送"
                 return target
             if source.stat().st_size > max_size:
                 raise SizeLimitException
             with TemporaryDirectory(dir=source.parent) as temp:
                 folder = Path(temp)
                 duration = await self._write_timeline(video, cid, folder, source)
-                if progress := current_download.get():
+                if progress:
                     await progress.wait()
                     progress.stage = "正在压制弹幕"
+                    progress.encoding_duration = duration
                 # Keep the subtitle filter path independent of the source filename and OS.
                 output = folder / "output.mp4"
                 bitrate = min(60000, max(128, int(max_size * 8 * 0.94 / duration / 1000) - 128))
                 await _run(
                     "ffmpeg",
                     "-nostdin",
+                    "-nostats",
+                    "-progress",
+                    "pipe:1",
                     "-v",
                     "error",
                     "-threads",
@@ -224,4 +243,7 @@ class DanmakuRenderer:
                 if output.stat().st_size > max_size:
                     raise SizeLimitException
                 output.replace(target)
+                if progress:
+                    progress.encoding_duration = 0
+                    progress.stage = "弹幕压制完成，正在准备发送"
         return target
