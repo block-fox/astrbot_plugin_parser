@@ -146,13 +146,18 @@ async def transcode_video_audio_to_lc(path: Path) -> Path:
         return path
 
     out_path = path.with_name(f"{path.stem}_lc.mp4")
+    # Another request can reuse the converted file as soon as it appears.
+    partial_path = path.with_name(f".{uuid4().hex}.part.mp4")
     try:
-        await write_mp4_with_aac_lc(path, out_path)
+        await write_mp4_with_aac_lc(path, partial_path)
+        partial_path.replace(out_path)
     except Exception as exc:
         logger.warning(
             f"Audio conversion failed for profile {profile}, using the original file: {exc}"
         )
         return path
+    finally:
+        partial_path.unlink(missing_ok=True)
 
     logger.info(
         f"Converted audio from {profile} to AAC-LC: {out_path.name} "

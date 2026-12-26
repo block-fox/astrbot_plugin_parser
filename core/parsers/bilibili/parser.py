@@ -1,6 +1,6 @@
 from asyncio import gather, timeout
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from re import Match
 from sys import platform as sys_platform
@@ -22,6 +22,7 @@ from ...exception import (
     DownloadException,
     DownloadLimitException,
     DurationLimitException,
+    SizeLimitException,
 )
 from ...models import (
     Author,
@@ -35,10 +36,12 @@ from ...models import (
     SendGroup,
     VideoContent,
 )
+from ...models.bilibili import BilibiliVideo
 from ..base import BaseParser, ParseException, handle
 from .api import BilibiliApiClient
 from .bangumi import Bangumi
 from .common import VIDEO_BASE_URL, WEB_BASE_URL
+from .danmaku import DanmakuRenderer
 from .dynamic import DynamicData, DynamicInfo
 from .login import BilibiliLogin
 from .presentation import fetch_presentation
@@ -164,6 +167,7 @@ class BilibiliParser(BaseParser):
         )
         self._resources.push_async_callback(self.downloader.close)
         self.bangumi = Bangumi(self)
+        self.danmaku = DanmakuRenderer()
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
@@ -313,74 +317,15 @@ class BilibiliParser(BaseParser):
         )
         author.description = signature
 
-        # Fetch signed playback URLs when the media is requested.
-        async def download_video():
-            output_path = self.cfg.temp_dir / f"{video_info.bvid}-{page_num}.mp4"
-            if output_path.exists():
-                return output_path
-            if page_info.duration > self.cfg.max_duration:
-                raise DurationLimitException
-            video_urls, audio_urls = await self.extract_download_urls(
-                video=video, page_index=page_info.index
-            )
-            if not video_urls:
-                raise DownloadException("未找到视频下载地址")
-            v_url = video_urls[0]
-            if not audio_urls:
-                source.url = v_url
-                return await self.downloader.download(
-                    v_url,
-                    file_name=output_path.name,
-                    backup_urls=video_urls[1:],
-                    parallel=True,
-                )
-            try:
-                return await self.downloader.download_av_and_merge(
-                    v_url,
-                    audio_urls[0],
-                    output_path=output_path,
-                    video_backups=video_urls[1:],
-                    audio_backups=audio_urls[1:],
-                    parallel=True,
-                )
-            except DownloadLimitException:
-                raise
-            except DownloadException:
-                logger.warning(
-                    f"Bilibili DASH download failed for {video_info.bvid} part "
-                    f"{page_info.index + 1}, trying HTML5 MP4"
-                )
-                playurl = await video.get_download_url(
-                    page_index=page_info.index, html5=True
-                )
-                playurl = playurl.get("video_info") or playurl
-                entries = playurl.get("durl") or []
-                if len(entries) != 1 or not str(playurl.get("format", "")).startswith(
-                    "mp4"
-                ):
-                    raise DownloadException("B站移动端未返回完整的 MP4 下载地址")
-                mp4 = MP4StreamDownloadURL(url=entries[0].get("url") or "")
-                candidates = _stream_urls(
-                    mp4, entries, bool(getattr(self.mycfg, "block_pcdn", False))
-                )
-                if not candidates:
-                    raise DownloadException("B站移动端未返回 MP4 下载地址")
-                path = await self.downloader.download(
-                    candidates[0],
-                    file_name=output_path.name,
-                    backup_urls=candidates[1:],
-                    parallel=True,
-                )
-                source.url = candidates[0]
-                return path
-
-        source = MediaSource(download_video)
         dimensions = None
         if (dimension := page_info.dimension) is not None:
             width, height = dimension.width, dimension.height
             if width is not None and height is not None and min(width, height) > 0:
                 dimensions = (width, height)
         if not variants:
+            source = self._video_source(
+                video, video_info.bvid, page_info.index, page_info.duration
+            )
             variants = [
                 ("", VideoContent(
                     source,
@@ -409,6 +354,165 @@ class BilibiliParser(BaseParser):
             bilibili=details,
             merge_video_messages=bool(getattr(self.mycfg, "merge_video_messages", False)),
         )
+
+    def _video_source(
+        self,
+        video: Video,
+        bvid: str,
+        index: int,
+        duration: int,
+        quality: VideoQuality | None = None,
+    ) -> MediaSource:
+        # Fetch signed playback URLs when the media is requested.
+        async def download_video():
+            if duration > self.cfg.max_duration:
+                raise DurationLimitException
+            variant = f"-{quality.value}" if quality else ""
+            output_path = self.cfg.temp_dir / f"{bvid}-{index + 1}{variant}.mp4"
+            converted = output_path.with_name(f"{output_path.stem}_lc.mp4")
+            if converted.is_file():
+                return converted
+            if output_path.is_file():
+                return output_path
+            video_urls, audio_urls = await self.extract_download_urls(
+                video=video, page_index=index, quality=quality
+            )
+            if not video_urls:
+                raise DownloadException("未找到视频下载地址")
+            v_url = video_urls[0]
+            if not audio_urls:
+                source.url = v_url
+                return await self.downloader.download(
+                    v_url,
+                    file_name=output_path.name,
+                    backup_urls=video_urls[1:],
+                    parallel=True,
+                )
+            try:
+                return await self.downloader.download_av_and_merge(
+                    v_url,
+                    audio_urls[0],
+                    output_path=output_path,
+                    video_backups=video_urls[1:],
+                    audio_backups=audio_urls[1:],
+                    parallel=True,
+                )
+            except DownloadLimitException:
+                raise
+            except DownloadException:
+                logger.warning(
+                    f"Bilibili DASH download failed for {bvid} part "
+                    f"{index + 1}, trying HTML5 MP4"
+                )
+                playurl = await video.get_download_url(
+                    page_index=index, html5=True
+                )
+                playurl = playurl.get("video_info") or playurl
+                entries = playurl.get("durl") or []
+                if len(entries) != 1 or not str(playurl.get("format", "")).startswith(
+                    "mp4"
+                ):
+                    raise DownloadException("B站移动端未返回完整的 MP4 下载地址")
+                mp4 = MP4StreamDownloadURL(url=entries[0].get("url") or "")
+                candidates = _stream_urls(
+                    mp4, entries, bool(getattr(self.mycfg, "block_pcdn", False))
+                )
+                if not candidates:
+                    raise DownloadException("B站移动端未返回 MP4 下载地址")
+                path = await self.downloader.download(
+                    candidates[0],
+                    file_name=output_path.name,
+                    backup_urls=candidates[1:],
+                    parallel=True,
+                )
+                source.url = candidates[0]
+                return path
+
+        source = MediaSource(download_video)
+        return source
+
+    async def chat_preview(self, result: ParseResult, part: BilibiliVideo) -> ParseResult:
+        """Only the chat copy uses one deferred stream, regardless of configured API variants."""
+        video = await self._get_video(bvid=part.bvid)
+        preview = replace(
+            result.video_contents[0],
+            source=self._video_source(
+                video, part.bvid, part.page_index, part.duration, VideoQuality._720P
+            ),
+            duration=part.duration,
+        )
+        return replace(
+            result,
+            contents=[preview],
+            send_groups=[result.send_groups[0], SendGroup(contents=[preview])],
+        )
+
+    async def requested_video(
+        self, part: BilibiliVideo, *, danmaku: bool
+    ) -> ParseResult:
+        if part.duration > self.cfg.max_duration:
+            raise DurationLimitException
+        video = await self._get_video(bvid=part.bvid)
+        if danmaku:
+            source = self._video_source(
+                video, part.bvid, part.page_index, part.duration, VideoQuality._720P
+            )
+            path = await self.danmaku.render(
+                video, part.cid, await source.get_path(), self.cfg.max_size
+            )
+            label = "弹幕版视频"
+        else:
+            data = await video.get_download_url(page_index=part.page_index)
+            streams, path = await self._download_hd(part, data)
+            label = self._quality_label(streams, "高清版视频")
+        content = VideoContent(MediaSource.from_path(path), duration=part.duration)
+        return self.result(
+            send_groups=[
+                SendGroup(render_card=False),
+                SendGroup(contents=[content], label=label),
+            ],
+            merge_video_messages=True,
+        )
+
+    async def _download_hd(
+        self, part: BilibiliVideo, data: dict
+    ) -> tuple[VideoStreams, Path]:
+        maximum = max(self.video_quality.value, VideoQuality._1080P.value)
+        qualities = sorted(
+            (q for q in VideoQuality if VideoQuality._720P.value < q.value <= maximum),
+            key=lambda q: q.value,
+            reverse=True,
+        )
+        tried = set()
+        for quality in qualities:
+            streams = self._select_streams(data, quality)
+            if streams.quality is None or streams.quality.value <= VideoQuality._720P.value:
+                break
+            if streams.quality in tried:
+                continue
+            tried.add(streams.quality)
+            name = f"{part.bvid}-{part.page_index + 1}-{streams.quality.value}-hd.mp4"
+            output = self.cfg.temp_dir / name
+            converted = output.with_name(f"{output.stem}_lc.mp4")
+            if converted.is_file():
+                if converted.stat().st_size <= self.cfg.max_size:
+                    return streams, converted
+                continue
+            audio = None
+            if streams.audio:
+                audio = self.downloader.download(
+                    streams.audio[0], default_suffix=".m4a", backup_urls=streams.audio[1:],
+                )
+            source = self._variant_source(streams, output, audio)
+            try:
+                path = await source.get_path()
+            except SizeLimitException:
+                continue
+            if path.stat().st_size <= self.cfg.max_size:
+                return streams, path
+        if tried:
+            raise SizeLimitException
+        raise DownloadException("本视频当前没有可用的更高清画质。")
 
     @staticmethod
     async def _video_summary(video: Video, page_index: int) -> str:
@@ -772,6 +876,7 @@ class BilibiliParser(BaseParser):
         bvid: str | None = None,
         avid: int | None = None,
         page_index: int = 0,
+        quality: VideoQuality | None = None,
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """解析视频下载链接
 
@@ -785,7 +890,7 @@ class BilibiliParser(BaseParser):
             video = await self._get_video(bvid=bvid, avid=avid)
 
         download_url_data = await video.get_download_url(page_index=page_index)
-        streams = self._select_streams(download_url_data, self.video_quality)
+        streams = self._select_streams(download_url_data, quality or self.video_quality)
         return streams.video, streams.audio
 
     def _select_streams(

@@ -26,10 +26,10 @@ from .core.config import PluginConfig
 from .core.downloaders.progress import DownloadProgress, current_download
 from .core.exception import ParseException
 from .core.models import LoginStatus
-from .core.models.bilibili import BangumiSelection
-from .core.parsers.bilibili.bangumi import BangumiDownloadOption, MIB
+from .core.models.bilibili import BangumiSelection, BilibiliVideo
+from .core.parsers.bilibili.bangumi import MIB, BangumiDownloadOption
 from .core.renderer import SearchCandidateRenderer
-from .core.sender import MessageSender
+from .core.sender import PREVIEW_SECONDS, MessageSender
 from .core.service import ParserService
 from .core.utils.arbiter import ArbiterContext, EmojiLikeArbiter
 from .core.utils.selection import SearchSelectionFilter
@@ -46,12 +46,13 @@ class BangumiMenu:
     selection: BangumiSelection
     expires_at: float
     select_episode: bool = False
+    danmaku: bool = False
     busy: bool = False
     download_options: tuple[BangumiDownloadOption, ...] = ()
     download_option: BangumiDownloadOption | None = None
 
 
-BANGUMI_MENU_SECONDS = 10 * 60
+BANGUMI_MENU_SECONDS = PREVIEW_SECONDS
 
 
 class ParserPlugin(Star):
@@ -63,6 +64,7 @@ class ParserPlugin(Star):
         self.search_renderer = SearchCandidateRenderer(self.cfg)
         self.bangumi_menus: dict[tuple[str, str], BangumiMenu] = {}
         self.bangumi_downloads: dict[tuple[str, str], tuple[DownloadProgress, Task]] = {}
+        self.video_requests: dict[tuple[str, BilibiliVideo, bool], Task] = {}
         self.arbiter = EmojiLikeArbiter()
         self.web_controller = WebController(context, self.cfg, self.service)
 
@@ -79,6 +81,7 @@ class ParserPlugin(Star):
     async def terminate(self) -> None:
         """Stop the parser service when AstrBot unloads the plugin."""
         tasks = [task for _, task in self.bangumi_downloads.values()]
+        tasks.extend(self.video_requests.values())
         for task in tasks:
             task.cancel()
         await gather(*tasks, return_exceptions=True)
@@ -295,6 +298,16 @@ class ParserPlugin(Star):
                 return
 
             value = selection_event.message_str.strip()
+            if isinstance(selection_event, AiocqhttpMessageEvent):
+                reply = next(
+                    (s for s in selection_event.get_messages() if isinstance(s, Reply)), None
+                )
+                if reply and (
+                    selection_event.unified_msg_origin, str(reply.id)
+                ) in self.sender.previews:
+                    # AstrBot's session waiter consumes the event before ordinary handlers.
+                    await self.on_bangumi_reply(selection_event)
+                    return
             if not re.fullmatch(r"[0-9]{1,6}", value):
                 return
             index = int(value) - 1
@@ -344,6 +357,11 @@ class ParserPlugin(Star):
                 if menu.expires_at + BANGUMI_MENU_SECONDS <= now and not menu.busy:
                     self.bangumi_menus.pop(key)
             key = self._bangumi_key(event)
+            if isinstance(event, AiocqhttpMessageEvent):
+                # The first selection must quote the preview. Only subsequent steps
+                # (quality, confirmation, episode number) consume unquoted replies.
+                self.bangumi_menus.pop(key, None)
+                return True
             menu = BangumiMenu(selection, now + BANGUMI_MENU_SECONDS)
             self.bangumi_menus[key] = menu
             try:
@@ -354,18 +372,32 @@ class ParserPlugin(Star):
                 raise
         return sent
 
-    async def _handle_bangumi_reply(self, event: AstrMessageEvent, text: str) -> bool:
+    async def _handle_bangumi_reply(
+        self, event: AstrMessageEvent, text: str, *, quoted: BangumiSelection | None = None,
+    ) -> bool:
         text = text.strip()
         is_number = re.fullmatch(r"[0-9]{1,6}", text) is not None
         if not is_number and text not in {"确认下载", "取消下载"}:
             return False
         key = self._bangumi_key(event)
         menu = self.bangumi_menus.get(key)
+        if quoted and menu and menu.busy:
+            event.stop_event()
+            await event.send(event.plain_result("上一条番剧请求正在处理，请稍候。"))
+            return True
+        if quoted:
+            menu = BangumiMenu(quoted, monotonic() + BANGUMI_MENU_SECONDS, danmaku=text == "2")
+            self.bangumi_menus[key] = menu
         if menu is None:
             return False
         number = int(text) if is_number else 0
         selection = menu.selection
-        maximum = len(menu.download_options) or (len(selection.episodes) if menu.select_episode else 2)
+        if quoted:
+            maximum = 3
+        elif menu.download_options:
+            maximum = len(menu.download_options)
+        else:
+            maximum = len(selection.episodes) if menu.select_episode else 2
         if is_number and not 1 <= number <= maximum:
             return False
         if not is_number and not menu.download_options:
@@ -388,7 +420,10 @@ class ParserPlugin(Star):
             if text == "取消下载":
                 menu.download_options = ()
                 menu.download_option = None
-                await event.send(event.plain_result("已取消下载。回 1 可重新选择画质，回 2 查看其他剧集。"))
+                if isinstance(event, AiocqhttpMessageEvent):
+                    await event.send(event.plain_result("已取消下载。可重新引用番剧聊天记录选择。"))
+                else:
+                    await event.send(event.plain_result("已取消下载。回 1 可重新选择画质，回 2 查看其他剧集。"))
             elif text == "确认下载":
                 if menu.download_option is None:
                     await event.send(event.plain_result("请先回复画质编号。"))
@@ -397,7 +432,9 @@ class ParserPlugin(Star):
                 else:
                     title = f"《{selection.title}》{selection.episode.label}"
                     progress = DownloadProgress(title)
-                    task = create_task(self._download_bangumi(event, selection, menu.download_option, progress))
+                    task = create_task(self._download_bangumi(
+                        event, selection, menu.download_option, progress, danmaku=menu.danmaku,
+                    ))
                     self.bangumi_downloads[key] = (progress, task)
                     menu.download_option = None
                     menu.download_options = ()
@@ -413,6 +450,8 @@ class ParserPlugin(Star):
                         prompt = f"超过 {bangumi.max_size / MIB:,.0f} MiB 上限，请回复其他画质编号或「取消下载」。"
                     else:
                         prompt = "回复「确认下载」开始，或回复「取消下载」。"
+                    if menu.danmaku:
+                        estimate += "，压制弹幕后大小会变化"
                     await event.send(event.plain_result(f"{option.label} · {estimate}\n{prompt}"))
                     if not exceeds_limit:
                         menu.download_option = option
@@ -420,7 +459,7 @@ class ParserPlugin(Star):
                 result = await self.service.parse_url(selection.episodes[number - 1].url)
                 if self.bangumi_menus.get(key) is menu:
                     await self._send_chat_result(event, result)
-            elif number == 2:
+            elif number == (3 if quoted else 2):
                 try:
                     image = await self.search_renderer.render_bangumi_episodes(
                         selection, thumbnail_loader=self.service.search_thumbnail,
@@ -443,7 +482,8 @@ class ParserPlugin(Star):
                     options = await self.service.bangumi().download_options(selection.episode)
                     if self.bangumi_menus.get(key) is menu:
                         lines = [f"{index}. {option.label}" for index, option in enumerate(options, 1)]
-                        await event.send(event.plain_result("\n".join(["请选择下载画质，回复编号", *lines])))
+                        heading = "请选择弹幕版画质，回复编号" if menu.danmaku else "请选择下载画质，回复编号"
+                        await event.send(event.plain_result("\n".join([heading, *lines])))
                         menu.download_options = options
         except ParseException as exc:
             if self.bangumi_menus.get(key) is menu:
@@ -455,11 +495,17 @@ class ParserPlugin(Star):
         finally:
             menu.busy = False
             menu.expires_at = monotonic() + BANGUMI_MENU_SECONDS
+            if (
+                isinstance(event, AiocqhttpMessageEvent) and self.bangumi_menus.get(key) is menu
+                and not menu.select_episode and not menu.download_options
+            ):
+                self.bangumi_menus.pop(key)
         return True
 
     async def _download_bangumi(
         self, event: AstrMessageEvent, selection: BangumiSelection,
         option: BangumiDownloadOption, progress: DownloadProgress,
+        *, danmaku: bool = False,
     ) -> None:
         key = self._bangumi_key(event)
         scope = current_download.set(progress)
@@ -468,9 +514,13 @@ class ParserPlugin(Star):
                 f"正在开始下载{progress.title}（{option.label}）。发送 /下载进度 查看，/暂停下载 暂停。"
             ))
             await progress.wait()
-            result = await self.service.bangumi().download(selection.episode, option)
+            bangumi = self.service.bangumi()
+            if danmaku:
+                result = await bangumi.download(selection.episode, option, danmaku=True)
+            else:
+                result = await bangumi.download(selection.episode, option)
             if not await self.sender.send_parse_result(event, result):
-                await event.send(event.plain_result("本集视频发送失败，请稍后回复 1 重试"))
+                await event.send(event.plain_result("本集视频发送失败，请重新选择本集重试"))
         except ParseException as exc:
             await event.send(event.plain_result(exc.message))
         except Exception as exc:
@@ -514,11 +564,73 @@ class ParserPlugin(Star):
         progress.resume()
         yield event.plain_result(f"已继续下载{progress.title}")
 
+    async def _send_requested_video(
+        self, event: AstrMessageEvent, part: BilibiliVideo, danmaku: bool,
+    ) -> None:
+        try:
+            if danmaku:
+                await event.send(event.plain_result("正在压制弹幕，完成后会发在这里。"))
+            result = await self.service.bilibili().requested_video(part, danmaku=danmaku)
+            if not await self.sender.send_parse_result(event, result):
+                await event.send(event.plain_result("视频发送失败，请稍后重试。"))
+        except ParseException as exc:
+            await event.send(event.plain_result(exc.message))
+        except Exception as exc:  # noqa: BLE001 - report background task failures without signed URLs
+            logger.warning(
+                "Bilibili video request failed for %s: %s", part.bvid, type(exc).__name__
+            )
+            await event.send(event.plain_result("视频处理失败，请稍后重试。"))
+        finally:
+            self.video_requests.pop((event.unified_msg_origin, part, danmaku), None)
+
+    async def _handle_preview_reply(
+        self, event: AiocqhttpMessageEvent, reply: Reply, text: str
+    ) -> bool:
+        key = (event.unified_msg_origin, str(reply.id))
+        preview = self.sender.previews.get(key)
+        if not preview:
+            return False
+        expires, target = preview
+        choices = ("1", "2", "3") if isinstance(target, BangumiSelection) else ("1", "2")
+        if text not in choices:
+            # A reply to this card cannot also be an answer to an older menu.
+            return True
+        if monotonic() >= expires:
+            event.stop_event()
+            self.sender.previews.pop(key, None)
+            await event.send(event.plain_result("这条解析记录已过期，请重新发送链接。"))
+            return True
+        if isinstance(target, BangumiSelection):
+            await self.sender.search_selections.cancel(event)
+            return await self._handle_bangumi_reply(event, text, quoted=target)
+        event.stop_event()
+        danmaku = text == "2"
+        job = (event.unified_msg_origin, target, danmaku)
+        if job in self.video_requests:
+            await event.send(event.plain_result("这个版本正在处理，请稍候。"))
+            return True
+        self.video_requests[job] = create_task(
+            self._send_requested_video(event, target, danmaku)
+        )
+        return True
+
     @filter.event_message_type(filter.EventMessageType.ALL, priority=maxsize)
     async def on_bangumi_reply(self, event: AstrMessageEvent) -> None:
-        """Route a numbered reply before ordinary chat handlers."""
-        if self._parser_allowed(event.unified_msg_origin):
-            await self._handle_bangumi_reply(event, event.message_str)
+        """Route quoted previews independently of group mention and link parsing rules."""
+        if not self._parser_allowed(event.unified_msg_origin):
+            return
+        if isinstance(event, AiocqhttpMessageEvent):
+            chain = event.get_messages()
+            reply = next((seg for seg in chain if isinstance(seg, Reply)), None)
+            if reply:
+                text = "".join(seg.text for seg in chain if isinstance(seg, Plain)).strip()
+                if await self._handle_preview_reply(
+                    event, reply, text or event.message_str.strip()
+                ):
+                    return
+                if str(reply.sender_id) != event.get_self_id():
+                    return
+        await self._handle_bangumi_reply(event, event.message_str)
 
     def _parser_allowed(self, session_id: str) -> bool:
         rules = self.cfg.rules
@@ -752,7 +864,7 @@ class ParserPlugin(Star):
         """
         try:
             result = await self.service.parse_url(url)
-            sent = await self.sender.send_parse_result(event, result)
+            sent = await self._send_chat_result(event, result)
             if not sent:
                 return "Media parsing completed, but sending failed."
             return "Media parsed and sent successfully."

@@ -11,7 +11,13 @@ from bilibili_api.video import Video
 
 from ...downloaders import AiohttpDownloader
 from ...models.bilibili import (
-    BilibiliAvatarLayer, BilibiliComment, BilibiliDetails, BilibiliImage, DanmakuEntry, UploaderVideo,
+    BilibiliAvatarLayer,
+    BilibiliComment,
+    BilibiliDetails,
+    BilibiliImage,
+    BilibiliVideo,
+    DanmakuEntry,
+    UploaderVideo,
 )
 from .video import VideoInfo
 
@@ -236,12 +242,13 @@ async def fetch_presentation(
         info.bvid, _number(raw.get("aid")), info.stat.view, info.stat.danmaku,
         info.stat.like, info.stat.coin, info.stat.favorite, info.stat.share, info.stat.reply,
     )
-    if not details.aid:
-        return details, ""
     pages = raw.get("pages") or ()
     page = _record(pages[page_index]) if 0 <= page_index < len(pages) else {}
     cid = _number(page.get("cid") or (raw.get("cid") if not page_index else 0))
     duration = _number(page.get("duration") or info.duration)
+    details.video = BilibiliVideo(info.bvid, page_index, cid, duration)
+    if not details.aid:
+        return details, ""
     related, online, comments, details.danmaku_list, space = await gather(
         _optional(video.get_detail()),
         _optional(video.get_online(page_index=page_index)),

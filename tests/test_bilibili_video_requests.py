@@ -1,0 +1,248 @@
+"""Verify the OneBot forward, quote routing, and deferred Bilibili media."""
+
+from asyncio import gather
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from astrbot.api.event import MessageChain
+from astrbot.core.message.components import Plain, Reply, Video
+from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
+from bilibili_api.video import VideoQuality
+from data.plugins.astrbot_plugin_parser.core import sender as delivery
+from data.plugins.astrbot_plugin_parser.core.exception import DownloadException, SizeLimitException
+from data.plugins.astrbot_plugin_parser.core.models import (
+    MediaSource,
+    ParseResult,
+    Platform,
+    SendGroup,
+    VideoContent,
+)
+from data.plugins.astrbot_plugin_parser.core.models.bilibili import (
+    BangumiEpisode,
+    BangumiSelection,
+    BilibiliDetails,
+    BilibiliVideo,
+)
+from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.bangumi import BangumiDownloadOption
+from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.danmaku import _Timeline
+from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.parser import (
+    BilibiliParser,
+    VideoStreams,
+)
+from data.plugins.astrbot_plugin_parser.core.service import ParserService
+from data.plugins.astrbot_plugin_parser.main import ParserPlugin
+
+PART = BilibiliVideo("BV1wHCNz1EhS", 1, 123, 45)
+
+
+@pytest.fixture
+def setup_chat(make_parser_config):
+    cfg = make_parser_config(
+        "bilibili", video_quality="_4K", video_low_quality="_1080P", video_codec_list=["AVC"]
+    )
+    cfg.rules.whitelist = []
+    cfg.rules.blacklist = []
+    cfg.rules.require_at_in_group = True
+    cfg.send.show_download_fail_tip = True
+    service = ParserService(cfg)
+    parser = BilibiliParser(cfg)
+    service._parsers["bilibili"] = parser
+    plugin = ParserPlugin.__new__(ParserPlugin)
+    plugin.cfg = cfg
+    plugin.service = service
+    plugin.sender = delivery.MessageSender(cfg, service)
+    plugin.bangumi_menus = {}
+    plugin.bangumi_downloads = {}
+    plugin.video_requests = {}
+    event = Mock(spec=AiocqhttpMessageEvent)
+    event.unified_msg_origin = "onebot:Group:100"
+    event.get_self_id.return_value = "101"
+    event.get_group_id.return_value = "100"
+    event.get_sender_id.return_value = "102"
+    event.is_private_chat.return_value = False
+    event.bot = Mock(call_action=AsyncMock(return_value={"message_id": -4}))
+    event.plain_result.side_effect = lambda s: s
+    event.chain_result.side_effect = MessageChain
+    return plugin, parser, event
+
+
+@pytest.mark.asyncio
+async def test_chat_uses_one_720p_video_and_routes_exact_quote(setup_chat, monkeypatch, tmp_path):
+    plugin, parser, event = setup_chat
+    original_load = AsyncMock()
+    variants = [VideoContent(MediaSource(original_load)) for _ in range(2)]
+    result = parser.result(
+        title="标题",
+        contents=variants,
+        bilibili=BilibiliDetails(PART.bvid, 1, 1, 1, 0, 0, 0, 0, 0, video=PART),
+        send_groups=[SendGroup(copy_card_text=True), *(SendGroup([v]) for v in variants)],
+    )
+    path = tmp_path / "720.mp4"
+    path.write_bytes(b"video")
+    monkeypatch.setattr(parser, "_get_video", AsyncMock())
+    monkeypatch.setattr(parser, "_video_source", Mock(return_value=MediaSource.from_path(path)))
+    monkeypatch.setattr(delivery, "transcode_video_audio_to_lc", AsyncMock(return_value=path))
+    monkeypatch.setattr(parser, "requested_video", AsyncMock())
+    assert await plugin._send_chat_result(event, result)
+    event.send.assert_not_awaited()
+    original_load.assert_not_awaited()
+    assert parser._video_source.call_args.args[1:] == (PART.bvid, 1, 45, VideoQuality._720P)
+    assert event.bot.call_action.await_args.args == ("send_group_forward_msg",)
+    messages = event.bot.call_action.await_args.kwargs["messages"]
+    nodes = [m["data"]["content"][0] for m in messages]
+    assert [n["type"] for n in nodes] == ["node", "video", "text"]
+    assert (
+        nodes[-1]["data"]["text"]
+        == "需要更高清的视频，引用这条消息回复1，需要有弹幕的回复2（不需要@机器人）"
+    )
+    assert len(result.video_contents) == 2
+    plugin.sender.send_parse_result = AsyncMock(return_value=True)
+    event.message_str = "2"
+    for chain in ([Plain("2")], [Reply(id=5), Plain("2")]):
+        event.get_messages.return_value = chain
+        await plugin.on_bangumi_reply(event)
+    event.stop_event.assert_not_called()
+    parser.requested_video.assert_not_awaited()
+    event.get_messages.return_value = [Reply(id="-4"), Plain(" 2 ")]
+    event.unified_msg_origin = "other"
+    await plugin.on_bangumi_reply(event)
+    assert not plugin.video_requests
+    event.unified_msg_origin = "onebot:Group:100"
+    # A newer result in the same group must not replace the quoted part.
+    plugin.sender.previews[(event.unified_msg_origin, "6")] = (float("inf"), replace(PART, cid=456))
+    await plugin.on_bangumi_reply(event)
+    await plugin.on_bangumi_reply(event)
+    await gather(*plugin.video_requests.values())
+    parser.requested_video.assert_awaited_once_with(PART, danmaku=True)
+    event.get_messages.return_value = [Reply(id=-4), Plain("1")]
+    await plugin.on_bangumi_reply(event)
+    await gather(*plugin.video_requests.values())
+    parser.requested_video.assert_awaited_with(PART, danmaku=False)
+    plugin.sender.previews[(event.unified_msg_origin, "-4")] = (0, PART)
+    await plugin.on_bangumi_reply(event)
+    assert "过期" in event.send.await_args.args[0]
+    assert parser.requested_video.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_episode_prompt_in_forward_and_confirmed_danmaku(setup_chat, monkeypatch):
+    plugin, parser, event = setup_chat
+    event.is_private_chat.return_value = True
+    episode = BangumiEpisode(1, "1", "标题", "", "", 42, 43, "", 45, None, False)
+    selection = BangumiSelection("番剧", episode, (episode,))
+    result = parser.result(
+        title="标题", bangumi=selection, send_groups=[SendGroup(copy_card_text=True)]
+    )
+    assert await plugin._send_chat_result(event, result)
+    assert event.bot.call_action.await_args.args == ("send_private_forward_msg",)
+    msg = event.bot.call_action.await_args.kwargs["messages"]
+    assert msg[-1]["data"]["content"][0]["data"]["text"] == delivery.BANGUMI_PROMPT
+    event.send.assert_not_awaited()
+    assert not plugin.bangumi_menus
+    option = BangumiDownloadOption("720P", VideoStreams(("stream",)))
+    monkeypatch.setattr(parser.bangumi, "download_options", AsyncMock(return_value=(option,)))
+    monkeypatch.setattr(parser.bangumi, "estimate_download", AsyncMock(return_value=1024))
+    monkeypatch.setattr(parser.bangumi, "download", AsyncMock())
+    plugin.sender.send_parse_result = AsyncMock(return_value=True)
+    plugin.search_renderer = SimpleNamespace(
+        render_bangumi_episodes=AsyncMock(return_value=b"grid")
+    )
+    event.get_messages.return_value = [Reply(id=-4), Plain("3")]
+    await plugin.on_bangumi_reply(event)
+    plugin.search_renderer.render_bangumi_episodes.assert_awaited_once()
+    event.get_messages.return_value = [Reply(id=-4), Plain("2")]
+    await plugin.on_bangumi_reply(event)
+    assert "弹幕版画质" in event.send.await_args.args[0]
+    event.message_str = "1"
+    event.get_messages.return_value = [Reply(id=86, sender_id="999"), Plain("1")]
+    await plugin.on_bangumi_reply(event)
+    parser.bangumi.estimate_download.assert_not_awaited()
+    event.get_messages.return_value = [Plain("1")]
+    await plugin.on_bangumi_reply(event)
+    assert "确认下载" in event.send.await_args.args[0]
+    parser.bangumi.download.assert_not_awaited()
+    event.message_str = "确认下载"
+    await plugin.on_bangumi_reply(event)
+    await plugin.bangumi_downloads[plugin._bangumi_key(event)][1]
+    parser.bangumi.download.assert_awaited_once_with(episode, option, danmaku=True)
+    assert not plugin.bangumi_menus
+
+
+@pytest.mark.asyncio
+async def test_hd_tries_smaller_hd_stream_but_never_repeats_720p(setup_chat, monkeypatch, tmp_path):
+    _, parser, _ = setup_chat
+    hd = VideoStreams(("hd",), quality=VideoQuality._1080P)
+    smaller = VideoStreams(("small",), quality=VideoQuality._720P)
+    best = VideoStreams(("4k",), quality=VideoQuality._4K)
+    fake = SimpleNamespace(get_download_url=AsyncMock(return_value={}))
+    monkeypatch.setattr(parser, "_get_video", AsyncMock(return_value=fake))
+    monkeypatch.setattr(parser, "_select_streams", Mock(side_effect=[best, hd, smaller]))
+    path = tmp_path / "hd.mp4"
+    path.write_bytes(b"video")
+    monkeypatch.setattr(
+        parser,
+        "_variant_source",
+        Mock(
+            side_effect=[
+                MediaSource(AsyncMock(side_effect=SizeLimitException())),
+                MediaSource.from_path(path),
+            ]
+        ),
+    )
+    result = await parser.requested_video(PART, danmaku=False)
+    assert len(result.send_groups) == 2
+    assert "1080P" in result.send_groups[1].label
+    with pytest.raises(DownloadException, match="没有可用的更高清"):
+        await parser.requested_video(PART, danmaku=False)
+
+
+def test_danmaku_lanes_color_timing_and_literal_text():
+    timeline = _Timeline(1280, 720)
+    item = SimpleNamespace(
+        dm_time=360.25, mode=1, color="ff0000", font_size=25, text="测试{\\pos(0,0)}\n下一行"
+    )
+    line = timeline.line(item, 400)
+    assert "0:06:00.25" in line and r"\move(1280,4," in line
+    assert r"\1c&H0000ff&" in line and r"\pos" not in line and line.count("\n") == 1
+    item.mode = 5
+    assert r"\an8\pos(640,52)" in timeline.line(item, 400)
+    item.mode = 4
+    assert r"\an8\pos(640,676)" in timeline.line(item, 400)
+    item.mode = 6
+    assert r"\move(-" in timeline.line(item, 400)
+    assert not timeline.line(item, 300)
+
+
+@pytest.mark.asyncio
+async def test_rejected_video_node_keeps_quotable_chat_record(setup_chat, tmp_path):
+    plugin, _, event = setup_chat
+    event.send = AsyncMock()
+    event.chain_result.side_effect = MessageChain
+    event.should_call_llm = Mock()
+    event.message_obj = SimpleNamespace(raw_message={})
+    event.bot.call_action.side_effect = [
+        delivery.ActionFailed(
+            {"retcode": 1400, "message": "video segment is not supported inside a forward node"}
+        ),
+        {"message_id": -25},
+    ]
+    path = tmp_path / "video.mp4"
+    path.write_bytes(b"video")
+    video = Video.fromFileSystem(str(path))
+    result = ParseResult(
+        Platform("bilibili", "B站"),
+        bilibili=BilibiliDetails(PART.bvid, 1, 1, 1, 0, 0, 0, 0, 0, video=PART),
+    )
+    chains = [[Plain("解析卡片")], [video], [Plain(delivery.VIDEO_PROMPT)]]
+    assert await plugin.sender._send_merged_result(event, result, chains)
+    assert event.bot.call_action.await_count == 2
+    retry = event.bot.call_action.await_args_list[1].kwargs["messages"]
+    assert all("video" not in node["data"]["content"][0]["type"] for node in retry)
+    assert any(
+        delivery.VIDEO_PROMPT in node["data"]["content"][0]["data"].get("text", "")
+        for node in retry
+    )
+    assert plugin.sender.previews[(event.unified_msg_origin, "-25")][1] == PART
+    assert event.send.await_count == 1

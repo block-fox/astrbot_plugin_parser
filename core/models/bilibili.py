@@ -46,6 +46,16 @@ def _paragraphs(lines: list[str]) -> list[str]:
 
 
 @dataclass(frozen=True, slots=True)
+class BilibiliVideo:
+    """Identify a part without keeping its signed URLs or preview assets alive."""
+
+    bvid: str
+    page_index: int
+    cid: int
+    duration: int
+
+
+@dataclass(frozen=True, slots=True)
 class BangumiEpisode:
     id: int
     number: str
@@ -231,6 +241,7 @@ class BilibiliDetails:
     author_color: str = ""
     uploads: list[UploaderVideo] = field(default_factory=list)
     danmaku_list: list[DanmakuEntry] = field(default_factory=list)
+    video: BilibiliVideo | None = None
 
     def metadata(self, timestamp: int | None, zone: tzinfo) -> list[str]:
         return [value for value in (

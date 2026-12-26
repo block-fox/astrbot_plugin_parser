@@ -53,9 +53,14 @@ from .models import (
     TextContent,
     VideoContent,
 )
+from .models.bilibili import BangumiSelection, BilibiliVideo
 from .service import ParserService
 from .utils.selection import SearchSelectionManager
 from .utils.transcode import transcode_video_audio_to_lc
+
+VIDEO_PROMPT = "需要更高清的视频，引用这条消息回复1，需要有弹幕的回复2（不需要@机器人）"
+BANGUMI_PROMPT = "需要下载本集，引用这条消息回复1，需要有弹幕的回复2，查看其他剧集回复3（不需要@机器人）"
+PREVIEW_SECONDS = 10 * 60
 
 
 async def _file_source(path: Path, media_base_url: str) -> str:
@@ -109,6 +114,41 @@ class MessageSender:
         self.service = service
         self.renderer = service.renderer
         self.search_selections = SearchSelectionManager(self.recall_search_candidates)
+        self.previews: dict[
+            tuple[str, str], tuple[float, BilibiliVideo | BangumiSelection]
+        ] = {}
+
+    async def _send_interactive_forward(
+        self,
+        event: AiocqhttpMessageEvent,
+        nodes: Nodes,
+        target: BilibiliVideo | BangumiSelection,
+    ) -> None:
+        # AstrBot's event.send discards the ID needed to distinguish quoted forwards.
+        payload = await nodes.to_dict()
+        if event.is_private_chat():
+            payload["user_id"] = event.get_sender_id()
+            action = "send_private_forward_msg"
+        else:
+            payload["group_id"] = event.get_group_id()
+            action = "send_group_forward_msg"
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if isinstance(raw, dict) and raw.get("self_id"):
+            payload["self_id"] = raw["self_id"]
+        event.should_call_llm(False)
+        response = await event.bot.call_action(action, **payload)
+        message_id = response.get("message_id") if isinstance(response, dict) else None
+        if not message_id or str(message_id) == "0":
+            logger.warning(
+                "OneBot did not return a message ID for the Bilibili preview"
+            )
+            return
+        now = monotonic()
+        for key, (expires, _) in list(self.previews.items()):
+            if expires + PREVIEW_SECONDS <= now:
+                self.previews.pop(key)
+        key = (event.unified_msg_origin, str(message_id))
+        self.previews[key] = (now + PREVIEW_SECONDS, target)
 
     async def send_search_candidates(
         self, event: AstrMessageEvent, image_bytes: bytes
@@ -430,10 +470,15 @@ class MessageSender:
                 else:
                     for label, text in sections:
                         chains.append([Plain(text if label == "解析文本" else f"【{label}】\n{text}")])
+            part = result.bilibili.video if result.bilibili else None
             if isinstance(event, AiocqhttpMessageEvent) and (
-                result.merge_video_messages or self.cfg.send.always_forward
+                part or result.bangumi or result.merge_video_messages or self.cfg.send.always_forward
             ):
                 video_chains = [chain for batch in await gather(*video_tasks) for chain in batch]
+                if result.bangumi:
+                    video_chains.append([Plain(BANGUMI_PROMPT)])
+                elif part:
+                    video_chains.append([Plain(VIDEO_PROMPT)])
                 if video_chains:
                     return await self._send_merged_result(
                         event, result, chains + video_chains
@@ -503,7 +548,11 @@ class MessageSender:
                     )
         started = monotonic()
         try:
-            await event.send(event.chain_result([Nodes(nodes)]))
+            target = result.bangumi or (result.bilibili.video if result.bilibili else None)
+            if target:
+                await self._send_interactive_forward(event, Nodes(nodes), target)
+            else:
+                await event.send(event.chain_result([Nodes(nodes)]))
             logger.debug(
                 "%s merged delivery took %.2fs",
                 result.platform.name,
@@ -581,6 +630,14 @@ class MessageSender:
         event: AstrMessageEvent,
         result: ParseResult,
     ) -> bool:
+        if (
+            isinstance(event, AiocqhttpMessageEvent)
+            and result.bilibili
+            and result.bilibili.video
+        ):
+            result = await self.service.bilibili().chat_preview(
+                result, result.bilibili.video
+            )
         groups = result.send_groups or [
             SendGroup(contents=list(self._iter_contents(result)))
         ]

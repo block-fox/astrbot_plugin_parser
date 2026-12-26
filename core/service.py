@@ -32,7 +32,6 @@ from .models import (
     VideoContent,
 )
 from .models.login import LoginCredential
-from .models.bilibili import BangumiEpisode
 from .parsers import BaseParser, BilibiliParser, QQChannelParser
 from .parsers.bilibili.bangumi import Bangumi
 from .parsers.base import LoginFlow
@@ -340,11 +339,14 @@ class ParserService:
             return await parser.api_client.search_bangumi(keyword, count=count)
         return []
 
-    def bangumi(self) -> Bangumi:
+    def bilibili(self) -> BilibiliParser:
         parser = self._parsers.get("bilibili")
         if not isinstance(parser, BilibiliParser):
             raise ContentUnavailableError("B 站解析器未启用")
-        return parser.bangumi
+        return parser
+
+    def bangumi(self) -> Bangumi:
+        return self.bilibili().bangumi
 
     def searchable_platforms(self) -> list[Platform]:
         """Return enabled platforms that implement search."""

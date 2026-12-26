@@ -308,18 +308,31 @@ class Bangumi:
         return sum(sizes) if all(sizes) else None
 
     async def download(
-        self, episode: BangumiEpisode, option: BangumiDownloadOption | None = None
+        self, episode: BangumiEpisode, option: BangumiDownloadOption | None = None,
+        *, danmaku: bool = False,
     ) -> ParseResult:
         """Prepare the confirmed quality, or use the configured automatic variants."""
         if option is not None:
             video = self._variant(episode, option.streams, {})
             async with self._download_slots:
-                await video.get_path()
+                source = await video.get_path()
+            label = "视频"
+            if danmaku:
+                timeline = await self.parser._get_video(avid=episode.aid, bvid=episode.bvid)
+                path = await self.parser.danmaku.render(
+                    timeline, episode.cid, source, self.max_size
+                )
+                video = VideoContent(
+                    MediaSource.from_path(path),
+                    duration=episode.duration,
+                    title=episode.title,
+                )
+                label = "弹幕版视频"
             return self.parser.result(
                 url=episode.url,
                 send_groups=[
                     SendGroup(render_card=False),
-                    SendGroup(contents=[video], label=f"视频（{option.label}）"),
+                    SendGroup(contents=[video], label=f"{label}（{option.label}）"),
                 ],
                 merge_video_messages=True,
                 media_max_size=self.max_size,
