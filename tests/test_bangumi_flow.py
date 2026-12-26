@@ -14,8 +14,7 @@ from data.plugins.astrbot_plugin_parser.core.exception import DownloadException,
 from data.plugins.astrbot_plugin_parser.core.models import MediaSource, VideoContent
 from data.plugins.astrbot_plugin_parser.core.models.bilibili import BangumiEpisode, BangumiSelection
 from data.plugins.astrbot_plugin_parser.core.parsers.bilibili import BilibiliParser
-from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.bangumi import BangumiDownloadOption
-from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.parser import VideoStreams
+from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.parser import VideoDownloadOption, VideoStreams
 
 
 EPISODE = BangumiEpisode(1, "1", "第一集", "", "会员", 4, 5, "", 21 * 60, None, True)
@@ -30,7 +29,7 @@ async def test_bangumi_menu_is_scoped_and_returns_to_download_prompt(monkeypatch
     )
     clock = Mock(return_value=100)
     monkeypatch.setattr(parser_main, "monotonic", clock)
-    plugin.bangumi_menus = {}
+    plugin.bilibili_menus = {}
     plugin.bangumi_downloads = {}
     plugin.sender = SimpleNamespace(
         search_selections=SimpleNamespace(cancel=AsyncMock()),
@@ -41,8 +40,8 @@ async def test_bangumi_menu_is_scoped_and_returns_to_download_prompt(monkeypatch
     first_result = SimpleNamespace(bangumi=BangumiSelection("番剧", EPISODE, (EPISODE, other)))
     next_result = SimpleNamespace(bangumi=replace(first_result.bangumi, episode=other))
     downloaded = object()
-    option = BangumiDownloadOption("720P 高清", VideoStreams(("video",)))
-    oversized = BangumiDownloadOption("4K 超高清", VideoStreams(("large-video",)))
+    option = VideoDownloadOption("720P 高清", VideoStreams(("video",)))
+    oversized = VideoDownloadOption("4K 超高清", VideoStreams(("large-video",)))
     bangumi = SimpleNamespace(
         download_options=AsyncMock(return_value=(oversized, option)),
         estimate_download=AsyncMock(side_effect=[1100 * parser_main.MIB, 42 * parser_main.MIB, 42 * parser_main.MIB]),
@@ -64,10 +63,10 @@ async def test_bangumi_menu_is_scoped_and_returns_to_download_prompt(monkeypatch
     owner, stranger = event("requester"), event("other")
     assert await plugin._send_chat_result(owner, first_result)
     owner.send.assert_awaited_once_with("若要下载本集请回 1，查看其他剧集请回 2")
-    assert not await plugin._handle_bangumi_reply(stranger, "2")
-    assert await plugin._handle_bangumi_reply(owner, "2")
+    assert not await plugin._handle_bilibili_reply(stranger, "2")
+    assert await plugin._handle_bilibili_reply(owner, "2")
     plugin.search_renderer.render_bangumi_episodes.assert_awaited_once()
-    assert await plugin._handle_bangumi_reply(owner, "2")
+    assert await plugin._handle_bilibili_reply(owner, "2")
     plugin.service.parse_url.assert_awaited_once_with(other.url)
     owner.send.assert_awaited_with("若要下载本集请回 1，查看其他剧集请回 2")
     clock.return_value += 90
@@ -83,25 +82,25 @@ async def test_bangumi_menu_is_scoped_and_returns_to_download_prompt(monkeypatch
     assert "2. 720P 高清" in owner.send.await_args.args[0]
     bangumi.estimate_download.assert_not_awaited()
     bangumi.download.assert_not_awaited()
-    assert await plugin._handle_bangumi_reply(owner, "1")
+    assert await plugin._handle_bilibili_reply(owner, "1")
     assert "预计 1,100.0 MiB" in owner.send.await_args.args[0]
     assert "超过 1,024 MiB 上限" in owner.send.await_args.args[0]
-    assert await plugin._handle_bangumi_reply(owner, "确认下载")
+    assert await plugin._handle_bilibili_reply(owner, "确认下载")
     bangumi.download.assert_not_awaited()
-    assert await plugin._handle_bangumi_reply(owner, "2")
+    assert await plugin._handle_bilibili_reply(owner, "2")
     assert "预计 42.0 MiB" in owner.send.await_args.args[0]
-    assert not await plugin._handle_bangumi_reply(stranger, "确认下载")
+    assert not await plugin._handle_bilibili_reply(stranger, "确认下载")
     bangumi.download.assert_not_awaited()
-    assert await plugin._handle_bangumi_reply(owner, "取消下载")
-    assert not await plugin._handle_bangumi_reply(owner, "确认下载")
+    assert await plugin._handle_bilibili_reply(owner, "取消下载")
+    assert not await plugin._handle_bilibili_reply(owner, "确认下载")
     bangumi.download.assert_not_awaited()
-    assert await plugin._handle_bangumi_reply(owner, "1")
-    assert await plugin._handle_bangumi_reply(owner, "2")
-    assert await plugin._handle_bangumi_reply(owner, "确认下载")
-    await plugin.bangumi_downloads[plugin._bangumi_key(owner)][1]
+    assert await plugin._handle_bilibili_reply(owner, "1")
+    assert await plugin._handle_bilibili_reply(owner, "2")
+    assert await plugin._handle_bilibili_reply(owner, "确认下载")
+    await plugin.bangumi_downloads[plugin._bilibili_key(owner)][1]
     bangumi.download.assert_awaited_once_with(other, option)
     plugin.sender.send_parse_result.assert_awaited_with(owner, downloaded)
-    clock.return_value += parser_main.BANGUMI_MENU_SECONDS + 1
+    clock.return_value += parser_main.PREVIEW_SECONDS + 1
     await plugin.on_bangumi_reply(owner)
     owner.send.assert_awaited_with("番剧选单已过期，请重新发送番剧链接")
     bangumi.download.assert_awaited_once()

@@ -2,13 +2,11 @@
 
 from asyncio import Lock, Semaphore, gather, timeout
 from contextlib import suppress
-from dataclasses import dataclass
-from re import fullmatch
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
-from aiohttp import ClientError, ClientTimeout
+from aiohttp import ClientTimeout
 from bilibili_api.comment import CommentResourceType, OrderType, get_comments_lazy
 from bilibili_api.video import Video, VideoQuality
 
@@ -22,17 +20,11 @@ from .common import WEB_BASE_URL
 from .presentation import _asset, _number, _optional, _record, fetch_danmaku, hot_comments
 
 if TYPE_CHECKING:
-    from .parser import BilibiliParser, VideoStreams
+    from .parser import BilibiliParser, VideoDownloadOption, VideoStreams
 
 
 API = "https://api.bilibili.com"
 MIB = 1024 * 1024
-
-
-@dataclass(frozen=True, slots=True)
-class BangumiDownloadOption:
-    label: str
-    streams: "VideoStreams"
 
 
 def cover_url(value: object) -> str:
@@ -292,34 +284,16 @@ class Bangumi:
 
         return await self._playback(episode, cookies)
 
-    async def download_options(self, episode: BangumiEpisode) -> tuple[BangumiDownloadOption, ...]:
+    async def download_options(self, episode: BangumiEpisode) -> tuple["VideoDownloadOption", ...]:
         data = await self._authorized_playback(episode)
-        if not data.get("dash"):
-            stream = self.parser._select_streams(data, self.parser.video_quality)
-            return (BangumiDownloadOption("原始画质", stream),)
-        available = {
-            _number(row.get("id")) for row in _record(data.get("dash")).get("video") or []
-            if isinstance(row, dict)
-        }
-        options = []
-        for quality in sorted(VideoQuality, key=lambda value: value.value, reverse=True):
-            if quality.value not in available or quality.value > self.parser.video_quality.value:
-                continue
-            with suppress(DownloadException):
-                streams = self.parser._select_streams(data, quality)
-                if streams.quality == quality:
-                    label = self.parser._quality_label(streams, "").strip("（）")
-                    options.append(BangumiDownloadOption(label, streams))
-        if not options:
-            raise DownloadException("本集没有可选的下载画质")
-        return tuple(options)
+        return self.parser.quality_options(data, self.parser.video_quality)
 
-    async def estimate_download(self, option: BangumiDownloadOption) -> int | None:
-        sizes = await self._track_sizes(option.streams)
+    async def estimate_download(self, option: "VideoDownloadOption") -> int | None:
+        sizes = await option.streams.track_sizes(self.downloader)
         return sum(sizes) if all(sizes) else None
 
     async def download(
-        self, episode: BangumiEpisode, option: BangumiDownloadOption | None = None,
+        self, episode: BangumiEpisode, option: "VideoDownloadOption | None" = None,
         *, danmaku: bool = False,
     ) -> ParseResult:
         """Prepare the confirmed quality, or use the configured automatic variants."""
@@ -488,28 +462,8 @@ class Bangumi:
 
         return VideoContent(MediaSource(load), duration=episode.duration, title=episode.title)
 
-    async def _track_sizes(self, streams: "VideoStreams") -> list[int]:
-        async def size(url: str) -> int:
-            headers = {**self.parser.headers, "Range": "bytes=0-0", "Accept-Encoding": "identity"}
-            try:
-                async with timeout(5), self.downloader.client.get(url, headers=headers) as response:
-                    if response.status == 206:
-                        matched = fullmatch(r"bytes 0-0/(\d+)", response.headers.get("Content-Range", ""))
-                        if matched:
-                            return int(matched[1])
-                    if (
-                        response.status == 200
-                        and response.headers.get("Content-Encoding", "identity").lower() == "identity"
-                    ):
-                        return response.content_length or 0
-            except (ClientError, TimeoutError):
-                pass
-            return 0
-
-        return await gather(size(streams.video[0]), *(size(url) for url in streams.audio[:1]))
-
     async def _check_track_sizes(self, streams: "VideoStreams") -> None:
-        sizes = await self._track_sizes(streams)
+        sizes = await streams.track_sizes(self.downloader)
         # The final MP4 is checked again after merging and audio conversion.
         if sum(sizes) > self.max_size:
             raise SizeLimitException

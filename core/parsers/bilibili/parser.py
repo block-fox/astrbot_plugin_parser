@@ -1,12 +1,14 @@
-from asyncio import gather, timeout
+from asyncio import Lock, gather, timeout
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from re import Match
+from re import Match, fullmatch
 from sys import platform as sys_platform
 from typing import ClassVar
 from urllib.parse import urlparse
+from weakref import WeakValueDictionary
 
+from aiohttp import ClientError
 from bilibili_api import get_selected_client, request_settings, select_client
 from bilibili_api.exceptions import ApiException
 from bilibili_api.opus import Opus
@@ -37,6 +39,7 @@ from ...models import (
     VideoContent,
 )
 from ...models.bilibili import BilibiliVideo
+from ...utils.transcode import transcode_video_audio_to_lc
 from ..base import BaseParser, ParseException, handle
 from .api import BilibiliApiClient
 from .bangumi import Bangumi
@@ -44,7 +47,7 @@ from .common import VIDEO_BASE_URL, WEB_BASE_URL
 from .danmaku import DanmakuRenderer
 from .dynamic import DynamicData, DynamicInfo
 from .login import BilibiliLogin
-from .presentation import fetch_presentation
+from .presentation import _number, _record, fetch_presentation
 from .video import AIConclusion, PageInfo, VideoInfo
 
 BLOCKED_PCDN_DOMAINS = (
@@ -80,6 +83,32 @@ class VideoStreams:
     audio: tuple[str, ...] = ()
     quality: VideoQuality | None = None
     codec: VideoCodecs | None = None
+
+    async def track_sizes(self, downloader: AiohttpDownloader) -> list[int]:
+        async def size(url: str) -> int:
+            headers = {**downloader.default_headers, "Range": "bytes=0-0", "Accept-Encoding": "identity"}
+            try:
+                async with timeout(5), downloader.client.get(url, headers=headers) as response:
+                    if response.status == 206:
+                        matched = fullmatch(r"bytes 0-0/(\d+)", response.headers.get("Content-Range", ""))
+                        if matched:
+                            return int(matched[1])
+                    if (
+                        response.status == 200
+                        and response.headers.get("Content-Encoding", "identity").lower() == "identity"
+                    ):
+                        return response.content_length or 0
+            except (ClientError, TimeoutError):
+                pass
+            return 0
+
+        return await gather(size(self.video[0]), *(size(url) for url in self.audio[:1]))
+
+
+@dataclass(frozen=True, slots=True)
+class VideoDownloadOption:
+    label: str
+    streams: VideoStreams
 
 
 def _is_pcdn_url(url: str) -> bool:
@@ -166,6 +195,7 @@ class BilibiliParser(BaseParser):
             config, headers=self.headers, proxy=self.proxy
         )
         self._resources.push_async_callback(self.downloader.close)
+        self._request_locks: WeakValueDictionary[Path, Lock] = WeakValueDictionary()
         self.bangumi = Bangumi(self)
         self.danmaku = DanmakuRenderer(getattr(config.rules, "danmaku_concurrency", None) or 1)
 
@@ -447,72 +477,97 @@ class BilibiliParser(BaseParser):
             send_groups=[result.send_groups[0], SendGroup(contents=[preview])],
         )
 
-    async def requested_video(
-        self, part: BilibiliVideo, *, danmaku: bool
-    ) -> ParseResult:
+    def quality_options(
+        self, data: dict, maximum: VideoQuality,
+    ) -> tuple[VideoDownloadOption, ...]:
+        """List only streams returned for this account and supported codecs."""
+        source = data.get("video_info") or data
+        if not source.get("dash"):
+            stream = self._select_streams(data, maximum)
+            with suppress(ValueError):
+                stream = replace(stream, quality=VideoQuality(_number(source.get("quality"))))
+            return (VideoDownloadOption(_QUALITY_LABELS.get(stream.quality, "原始画质"), stream),)
+
+        available = {
+            _number(row.get("id")) for row in _record(source["dash"]).get("video") or []
+            if isinstance(row, dict)
+        }
+        options = []
+        for quality in sorted(VideoQuality, key=lambda value: value.value, reverse=True):
+            if quality.value not in available or quality.value > maximum.value:
+                continue
+            with suppress(DownloadException):
+                streams = self._select_streams(data, quality)
+                # The detector can return a lower quality when a codec is unavailable.
+                if streams.quality == quality:
+                    label = _QUALITY_LABELS.get(quality, quality.name)
+                    options.append(VideoDownloadOption(label, streams))
+        if not options:
+            raise DownloadException("当前没有可选的下载画质。")
+        return tuple(options)
+
+    async def download_options(
+        self, part: BilibiliVideo, *, danmaku: bool,
+    ) -> tuple[VideoDownloadOption, ...]:
         if part.duration > self.cfg.max_duration:
             raise DurationLimitException
         video = await self._get_video(bvid=part.bvid)
+        data = await video.get_download_url(page_index=part.page_index)
+        maximum = max(self.video_quality, VideoQuality._1080P, key=lambda q: q.value)
+        options = self.quality_options(data, maximum)
         if danmaku:
-            source = self._video_source(
-                video, part.bvid, part.page_index, part.duration, VideoQuality._720P
-            )
-            path = await self.danmaku.render(
-                video, part.cid, await source.get_path(), self.cfg.max_size
-            )
-            label = "弹幕版视频"
-        else:
-            data = await video.get_download_url(page_index=part.page_index)
-            streams, path = await self._download_hd(part, data)
-            label = self._quality_label(streams, "高清版视频")
+            return options
+        hd = tuple(
+            option for option in options
+            if option.streams.quality and option.streams.quality.value > VideoQuality._720P.value
+        )
+        if not hd:
+            raise DownloadException("本视频当前没有可用的更高清画质。")
+        return hd
+
+    async def estimate_download(self, option: VideoDownloadOption) -> int | None:
+        sizes = await option.streams.track_sizes(self.downloader)
+        return sum(sizes) if all(sizes) else None
+
+    async def _download_selected(self, part: BilibiliVideo, streams: VideoStreams) -> Path:
+        # A preview may have fallen back to a lower quality. Use a separate cache
+        # for the exact user selection, shared by the plain and danmaku versions.
+        quality = streams.quality.value if streams.quality else "mp4"
+        codec = streams.codec.name.lower() if streams.codec else "native"
+        output = self.cfg.temp_dir / f"{part.bvid}-{part.page_index + 1}-{part.cid}-{quality}-{codec}-selected.mp4"
+        converted = output.with_name(f"{output.stem}_lc.mp4")
+        lock = self._request_locks.setdefault(output, Lock())
+        async with lock:
+            if converted.is_file():
+                path = converted
+            else:
+                source = self._variant_source(streams, output, None)
+                path = await source.get_path()
+                if path.stat().st_size > self.cfg.max_size:
+                    raise SizeLimitException
+                path = await transcode_video_audio_to_lc(path)
+            if path.stat().st_size > self.cfg.max_size:
+                raise SizeLimitException
+            return path
+
+    async def requested_video(
+        self, part: BilibiliVideo, option: VideoDownloadOption, *, danmaku: bool,
+    ) -> ParseResult:
+        if part.duration > self.cfg.max_duration:
+            raise DurationLimitException
+        path = await self._download_selected(part, option.streams)
+        if danmaku:
+            video = await self._get_video(bvid=part.bvid)
+            path = await self.danmaku.render(video, part.cid, path, self.cfg.max_size)
+        label = "弹幕版视频" if danmaku else "高清版视频"
         content = VideoContent(MediaSource.from_path(path), duration=part.duration)
         return self.result(
             send_groups=[
                 SendGroup(render_card=False),
-                SendGroup(contents=[content], label=label),
+                SendGroup(contents=[content], label=f"{label}（{option.label}）"),
             ],
             send_video_directly=True,
         )
-
-    async def _download_hd(
-        self, part: BilibiliVideo, data: dict
-    ) -> tuple[VideoStreams, Path]:
-        maximum = max(self.video_quality.value, VideoQuality._1080P.value)
-        qualities = sorted(
-            (q for q in VideoQuality if VideoQuality._720P.value < q.value <= maximum),
-            key=lambda q: q.value,
-            reverse=True,
-        )
-        tried = set()
-        for quality in qualities:
-            streams = self._select_streams(data, quality)
-            if streams.quality is None or streams.quality.value <= VideoQuality._720P.value:
-                break
-            if streams.quality in tried:
-                continue
-            tried.add(streams.quality)
-            name = f"{part.bvid}-{part.page_index + 1}-{streams.quality.value}-hd.mp4"
-            output = self.cfg.temp_dir / name
-            converted = output.with_name(f"{output.stem}_lc.mp4")
-            if converted.is_file():
-                if converted.stat().st_size <= self.cfg.max_size:
-                    return streams, converted
-                continue
-            audio = None
-            if streams.audio:
-                audio = self.downloader.download(
-                    streams.audio[0], default_suffix=".m4a", backup_urls=streams.audio[1:],
-                )
-            source = self._variant_source(streams, output, audio)
-            try:
-                path = await source.get_path()
-            except SizeLimitException:
-                continue
-            if path.stat().st_size <= self.cfg.max_size:
-                return streams, path
-        if tried:
-            raise SizeLimitException
-        raise DownloadException("本视频当前没有可用的更高清画质。")
 
     @staticmethod
     async def _video_summary(video: Video, page_index: int) -> str:
@@ -587,12 +642,13 @@ class BilibiliParser(BaseParser):
         async def download() -> Path:
             if output.is_file():
                 return output
-            if audio is not None:
+            if streams.audio:
                 return await transfer.download_av_and_merge(
                     streams.video[0],
                     streams.audio[0],
                     output_path=output,
                     video_backups=streams.video[1:],
+                    audio_backups=streams.audio[1:],
                     parallel=True,
                     audio_source=audio,
                 )

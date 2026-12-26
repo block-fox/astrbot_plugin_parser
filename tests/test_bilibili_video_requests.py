@@ -27,16 +27,27 @@ from data.plugins.astrbot_plugin_parser.core.models.bilibili import (
     BilibiliDetails,
     BilibiliVideo,
 )
-from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.bangumi import BangumiDownloadOption
 from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.danmaku import _Timeline
 from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.parser import (
     BilibiliParser,
+    VideoDownloadOption,
     VideoStreams,
 )
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
 from data.plugins.astrbot_plugin_parser.main import ParserPlugin
 
 PART = BilibiliVideo("BV1wHCNz1EhS", 1, 123, 45)
+HD = VideoDownloadOption("1080P 全高清", VideoStreams(("hd",), ("audio",), VideoQuality._1080P))
+SD = VideoDownloadOption("720P 高清", VideoStreams(("sd",), ("audio",), VideoQuality._720P))
+
+
+async def reply(plugin, event, text, quote=None):
+    event.message_str = text
+    chain = [Plain(text)]
+    if quote is not None:
+        chain.insert(0, Reply(id=quote))
+    event.get_messages.return_value = chain
+    await plugin.on_bangumi_reply(event)
 
 
 @pytest.fixture
@@ -56,7 +67,7 @@ def setup_chat(make_parser_config):
     plugin.cfg = cfg
     plugin.service = service
     plugin.sender = delivery.MessageSender(cfg, service)
-    plugin.bangumi_menus = {}
+    plugin.bilibili_menus = {}
     plugin.bangumi_downloads = {}
     plugin.video_requests = {}
     event = Mock(spec=AiocqhttpMessageEvent)
@@ -90,6 +101,8 @@ async def test_chat_uses_one_720p_video_and_routes_exact_quote(setup_chat, monke
     monkeypatch.setattr(parser, "_video_source", Mock(return_value=MediaSource.from_path(path)))
     monkeypatch.setattr(delivery, "transcode_video_audio_to_lc", AsyncMock(return_value=path))
     monkeypatch.setattr(parser, "requested_video", AsyncMock())
+    monkeypatch.setattr(parser, "download_options", AsyncMock(side_effect=[(HD, SD), (HD,)]))
+    monkeypatch.setattr(parser, "estimate_download", AsyncMock(return_value=2 * 1024 * 1024))
     assert await plugin._send_chat_result(event, result)
     event.send.assert_not_awaited()
     original_load.assert_not_awaited()
@@ -119,15 +132,38 @@ async def test_chat_uses_one_720p_video_and_routes_exact_quote(setup_chat, monke
     # A newer result in the same group must not replace the quoted part.
     plugin.sender.previews[(event.unified_msg_origin, "6")] = (float("inf"), replace(PART, cid=456))
     await plugin.on_bangumi_reply(event)
-    await plugin.on_bangumi_reply(event)
+    parser.download_options.assert_awaited_once_with(PART, danmaku=True)
+    assert "请选择弹幕版画质" in event.send.await_args.args[0]
+    assert "2. 720P 高清" in event.send.await_args.args[0]
+    assert not plugin.video_requests
+    parser.estimate_download.assert_not_awaited()
+    await reply(plugin, event, "确认下载")
+    assert "请先回复画质编号" in event.send.await_args.args[0]
+    await reply(plugin, event, "1")
+    parser.estimate_download.assert_awaited_once_with(HD)
+    assert "预计 2.0 MiB" in event.send.await_args.args[0]
+    assert "压制弹幕" in event.send.await_args.args[0]
+    assert not plugin.video_requests
+    parser.requested_video.assert_not_awaited()
+    event.get_sender_id.return_value = "103"
+    await reply(plugin, event, "确认下载")
+    assert not plugin.video_requests
+    event.get_sender_id.return_value = "102"
+    await reply(plugin, event, "确认下载")
+    await reply(plugin, event, "确认下载")
     await gather(*(request.task for request in plugin.video_requests.values()))
-    parser.requested_video.assert_awaited_once_with(PART, danmaku=True)
-    event.get_messages.return_value = [Reply(id=-4), Plain("1")]
-    await plugin.on_bangumi_reply(event)
+    parser.requested_video.assert_awaited_once_with(PART, HD, danmaku=True)
+    await reply(plugin, event, "1", quote=-4)
+    assert "请选择下载画质" in event.send.await_args.args[0]
+    assert not plugin.video_requests
+    await reply(plugin, event, "1")
+    assert "确认下载" in event.send.await_args.args[0]
+    assert not plugin.video_requests
+    await reply(plugin, event, "确认下载")
     await gather(*(request.task for request in plugin.video_requests.values()))
-    parser.requested_video.assert_awaited_with(PART, danmaku=False)
+    parser.requested_video.assert_awaited_with(PART, HD, danmaku=False)
     plugin.sender.previews[(event.unified_msg_origin, "-4")] = (0, PART)
-    await plugin.on_bangumi_reply(event)
+    await reply(plugin, event, "2", quote=-4)
     assert "过期" in event.send.await_args.args[0]
     assert parser.requested_video.await_count == 2
 
@@ -146,8 +182,8 @@ async def test_episode_prompt_in_forward_and_confirmed_danmaku(setup_chat, monke
     msg = event.bot.call_action.await_args.kwargs["messages"]
     assert msg[-1]["data"]["content"][0]["data"]["text"] == delivery.BANGUMI_PROMPT
     event.send.assert_not_awaited()
-    assert not plugin.bangumi_menus
-    option = BangumiDownloadOption("720P", VideoStreams(("stream",)))
+    assert not plugin.bilibili_menus
+    option = VideoDownloadOption("720P", VideoStreams(("stream",)))
     monkeypatch.setattr(parser.bangumi, "download_options", AsyncMock(return_value=(option,)))
     monkeypatch.setattr(parser.bangumi, "estimate_download", AsyncMock(return_value=1024))
     monkeypatch.setattr(parser.bangumi, "download", AsyncMock())
@@ -171,37 +207,91 @@ async def test_episode_prompt_in_forward_and_confirmed_danmaku(setup_chat, monke
     parser.bangumi.download.assert_not_awaited()
     event.message_str = "确认下载"
     await plugin.on_bangumi_reply(event)
-    await plugin.bangumi_downloads[plugin._bangumi_key(event)][1]
+    await plugin.bangumi_downloads[plugin._bilibili_key(event)][1]
     parser.bangumi.download.assert_awaited_once_with(episode, option, danmaku=True)
-    assert not plugin.bangumi_menus
+    assert not plugin.bilibili_menus
 
 
 @pytest.mark.asyncio
-async def test_hd_tries_smaller_hd_stream_but_never_repeats_720p(setup_chat, monkeypatch, tmp_path):
+async def test_video_menu_filters_by_mode_and_codec_without_downloading(setup_chat, monkeypatch):
     _, parser, _ = setup_chat
-    hd = VideoStreams(("hd",), quality=VideoQuality._1080P)
-    smaller = VideoStreams(("small",), quality=VideoQuality._720P)
-    best = VideoStreams(("4k",), quality=VideoQuality._4K)
-    fake = SimpleNamespace(get_download_url=AsyncMock(return_value={}))
-    monkeypatch.setattr(parser, "_get_video", AsyncMock(return_value=fake))
-    monkeypatch.setattr(parser, "_select_streams", Mock(side_effect=[best, hd, smaller]))
-    path = tmp_path / "hd.mp4"
-    path.write_bytes(b"video")
-    monkeypatch.setattr(
-        parser,
-        "_variant_source",
-        Mock(
-            side_effect=[
-                MediaSource(AsyncMock(side_effect=SizeLimitException())),
-                MediaSource.from_path(path),
-            ]
-        ),
-    )
-    result = await parser.requested_video(PART, danmaku=False)
-    assert len(result.send_groups) == 2
-    assert "1080P" in result.send_groups[1].label
+    data = {"video_info": {"dash": {"video": [
+        {"id": quality.value} for quality in (
+            VideoQuality._8K, VideoQuality._4K, VideoQuality._1080P, VideoQuality._720P,
+        )
+    ]}}}
+    video = SimpleNamespace(get_download_url=AsyncMock(return_value=data))
+    monkeypatch.setattr(parser, "_get_video", AsyncMock(return_value=video))
+    # A 4K stream is advertised but unsupported by the configured codec.
+    def select(data, quality):
+        return SD.streams if quality == VideoQuality._720P else HD.streams
+
+    monkeypatch.setattr(parser, "_select_streams", Mock(side_effect=select))
+    monkeypatch.setattr(parser, "_variant_source", Mock())
+    assert await parser.download_options(PART, danmaku=True) == (HD, SD)
+    video.get_download_url.assert_awaited_once_with(page_index=1)
+    assert await parser.download_options(PART, danmaku=False) == (HD,)
+    parser._select_streams.side_effect = None
+    parser._select_streams.return_value = SD.streams
     with pytest.raises(DownloadException, match="没有可用的更高清"):
-        await parser.requested_video(PART, danmaku=False)
+        await parser.download_options(PART, danmaku=False)
+    assert await parser.download_options(PART, danmaku=True) == (SD,)
+    parser._variant_source.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_oversize_reselection_cancellation_and_switching_modes(setup_chat, monkeypatch):
+    plugin, parser, event = setup_chat
+    plugin.sender.previews[(event.unified_msg_origin, "5")] = (float("inf"), PART)
+    monkeypatch.setattr(parser, "download_options", AsyncMock(return_value=(HD, SD)))
+    monkeypatch.setattr(parser, "estimate_download", AsyncMock(side_effect=[1000, plugin.cfg.max_size + 1, None]))
+    monkeypatch.setattr(parser, "requested_video", AsyncMock())
+    await reply(plugin, event, "2", quote=5)
+    await reply(plugin, event, "2")
+    await reply(plugin, event, "9")
+    assert "画质编号无效" in event.send.await_args.args[0]
+    await reply(plugin, event, "确认下载")
+    assert "请先回复画质编号" in event.send.await_args.args[0]
+    await reply(plugin, event, "1")
+    assert "超过 10 MiB 上限" in event.send.await_args.args[0]
+    await reply(plugin, event, "确认下载")
+    assert "请先回复画质编号" in event.send.await_args.args[0]
+    await reply(plugin, event, "2")
+    assert "暂未提供媒体大小" in event.send.await_args.args[0]
+    await reply(plugin, event, "1", quote=5)
+    await reply(plugin, event, "确认下载")
+    assert "请先回复画质编号" in event.send.await_args.args[0]
+    await reply(plugin, event, "取消下载")
+    await reply(plugin, event, "确认下载")
+    assert not plugin.bilibili_menus and not plugin.video_requests
+    parser.requested_video.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_danmaku_uses_selected_stream_and_audio_without_downgrade(
+    setup_chat, monkeypatch, tmp_path,
+):
+    _, parser, _ = setup_chat
+    video = Mock()
+    monkeypatch.setattr(parser, "_get_video", AsyncMock(return_value=video))
+    monkeypatch.setattr(parser.danmaku, "render", AsyncMock(return_value=tmp_path / "dm.mp4"))
+    path = tmp_path / "1080.mp4"
+    path.write_bytes(b"test")
+    merge = AsyncMock(return_value=path)
+    monkeypatch.setattr(parser.downloader, "download_av_and_merge", merge)
+    monkeypatch.setattr(
+        "data.plugins.astrbot_plugin_parser.core.parsers.bilibili.parser.transcode_video_audio_to_lc",
+        AsyncMock(return_value=path),
+    )
+    result = await parser.requested_video(PART, HD, danmaku=True)
+    assert result.send_video_directly
+    assert "1080P" in result.send_groups[1].label
+    assert merge.await_args.args == ("hd", "audio")
+    parser.danmaku.render.assert_awaited_once_with(video, PART.cid, path, parser.cfg.max_size)
+    merge.side_effect = SizeLimitException()
+    with pytest.raises(SizeLimitException):
+        await parser.requested_video(PART, HD, danmaku=False)
+    assert merge.await_count == 2
 
 
 def test_danmaku_lanes_color_timing_and_literal_text():
@@ -267,13 +357,16 @@ async def test_requested_video_retry_only_resends_native_video(
     monkeypatch.setattr(delivery, "sleep", AsyncMock())
     monkeypatch.setattr(delivery, "transcode_video_audio_to_lc", AsyncMock(return_value=path))
     monkeypatch.setattr(parser, "_get_video", AsyncMock())
-    download = AsyncMock(return_value=(VideoStreams(("video",), quality=VideoQuality._1080P), path))
-    monkeypatch.setattr(parser, "_download_hd", download)
+    download = AsyncMock(return_value=path)
+    monkeypatch.setattr(parser, "_download_selected", download)
+    monkeypatch.setattr(parser, "download_options", AsyncMock(return_value=(HD,)))
+    monkeypatch.setattr(parser, "estimate_download", AsyncMock(return_value=1024))
     sent = []
 
     async def send(message):
         if isinstance(message, str):
-            sent.append(message)
+            if "发送失败" in message:
+                sent.append(message)
             return
         video, = message.chain
         assert isinstance(video, Video)
@@ -283,7 +376,9 @@ async def test_requested_video_retry_only_resends_native_video(
 
     event.send.side_effect = send
     plugin.sender.previews[(event.unified_msg_origin, "5")] = (float("inf"), PART)
-    await plugin._handle_preview_reply(event, Reply(id=5), "1")
+    await reply(plugin, event, "1", quote=5)
+    await reply(plugin, event, "1")
+    await reply(plugin, event, "确认下载")
     await gather(*(request.task for request in plugin.video_requests.values()))
     download.assert_awaited_once()
     assert sent[:attempts] == ["video"] * attempts
@@ -309,7 +404,11 @@ async def test_encoding_progress_is_scoped_to_requester(setup_chat, monkeypatch)
     monkeypatch.setattr(parser, "requested_video", encode)
     plugin.sender.send_parse_result = AsyncMock(return_value=True)
     plugin.sender.previews[(event.unified_msg_origin, "5")] = (float("inf"), PART)
-    await plugin._handle_preview_reply(event, Reply(id=5), "2")
+    monkeypatch.setattr(parser, "download_options", AsyncMock(return_value=(HD, SD)))
+    monkeypatch.setattr(parser, "estimate_download", AsyncMock(return_value=1024))
+    await reply(plugin, event, "2", quote=5)
+    await reply(plugin, event, "2")
+    await reply(plugin, event, "确认下载")
     try:
         await wait_for(started.wait(), 3)
         assert "-下载进度" in event.send.await_args.args[0]
