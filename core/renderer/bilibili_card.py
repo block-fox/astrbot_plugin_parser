@@ -1,4 +1,4 @@
-"""Render the web-style Bilibili video card with Pillow."""
+"""Load Bilibili card media and provide a Pillow fallback for browserless hosts."""
 
 import asyncio
 import re
@@ -7,9 +7,13 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from astrbot.api import logger
+
 from ..models.bilibili import BangumiOverview, BilibiliComment, BilibiliImage, format_bilibili_time
+from .bilibili_web import render_web_card
 
 
+_BROWSER_SLOTS = asyncio.Semaphore(2)
 WIDTH = 1060
 LEFT = 30
 RIGHT = WIDTH - LEFT
@@ -163,7 +167,7 @@ class BilibiliCard:
         )):
             x = LEFT + index * 132
             self.icon(icon, x, self.y, 26)
-            self.label(x + 37, self.y + 6, self.compact(count), 16, "#00aeec" if index < 3 else MUTED)
+            self.label(x + 37, self.y + 6, self.compact(count), 16, MUTED)
         self.y += 43
         self.divider()
         self.y += 23
@@ -309,13 +313,21 @@ class BilibiliCard:
 
 
 async def render_bilibili_card(result, details, config, load_media) -> Image.Image:
-    sources = dict.fromkeys(image.source.origin for comment in details.comments for image in comment.images())
+    sources = {}
     if result.author and result.author.avatar:
         sources[result.author.avatar.origin] = None
     if cover := details.cover or (result.video_contents[0].cover if result.video_contents else None):
         sources[cover.origin] = None
-    if details.bangumi_overview and (poster := details.bangumi_overview.poster):
-        sources[poster.origin] = None
+    if overview := details.bangumi_overview:
+        if overview.poster:
+            sources[overview.poster.origin] = None
+        for _, _, image in overview.extras:
+            sources[image.source.origin] = None
+    for comment in details.comments:
+        for image in comment.images():
+            sources[image.source.origin] = None
+    for video in details.related:
+        sources[video.cover.source.origin] = None
 
     async def load(source):
         try:
@@ -325,6 +337,12 @@ async def render_bilibili_card(result, details, config, load_media) -> Image.Ima
             return None
 
     paths = dict(zip(sources, await asyncio.gather(*(load(source) for source in sources)), strict=True))
+
+    try:
+        async with _BROWSER_SLOTS:
+            return await asyncio.to_thread(render_web_card, result, details, config, paths, cover)
+    except Exception as exc:
+        logger.warning("Bilibili web card unavailable (%s), using Pillow", type(exc).__name__)
 
     def draw():
         card = BilibiliCard(config.font_path, config.resource_dir / "bilibili", paths)

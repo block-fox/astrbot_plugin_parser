@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
+<style>{% include 'video.css' %}</style>
+</head>
+{% macro icon(name, size=20) -%}
+<svg width="{{ size }}" height="{{ size }}" viewBox="0 0 20 20"><use href="#{{ name }}"/></svg>
+{%- endmacro %}
+{% macro photo(src, cls='') -%}
+{% if src %}<img class="{{ cls }}" src="{{ src }}" alt="">{% endif %}
+{%- endmacro %}
+{% macro avatar(entry, small) %}
+<div class="avatar">
+  {% if small or not entry.avatar_layers|selectattr('kind', 'equalto', 'avatar')|list %}
+    {{ photo(media(entry.avatar), 'face') }}
+  {% endif %}
+  {% if not small %}
+    {% for layer in entry.avatar_layers %}
+      {% set src = icons.get(layer.badge) or media(layer.image) or (media(entry.avatar) if layer.kind == 'avatar' else '') %}
+      <div class="layer layer-{{ layer.kind }}" style="left:{{ (layer.x + 0.5)*100 }}%; top:{{ (layer.y + 0.5)*100 }}%; width:{{ layer.width*100 }}%; height:{{ layer.height*100 }}%; background:{{ color('#' + layer.color[-6:], 'transparent') }}">{{ photo(src) }}</div>
+    {% endfor %}
+  {% endif %}
+</div>
+{% endmacro %}
+{% macro comment(entry, child=false) %}
+<div class="{{ 'reply' if child else 'thread' }}">
+  {{ avatar(entry, child) }}
+  {% if not child and media(entry.card, 576) %}
+  <div class="sailing" style="color:{{ color(entry.card_color, '#9499a0') }}">
+    {{ photo(media(entry.card, 576)) }}{% if entry.card_number %}<b>{{ entry.card_number }}</b>{% endif %}
+  </div>
+  {% endif %}
+  <div class="content">
+    <span class="identity"><span class="name" style="color:{{ color(entry.nickname_color) }}">{{ entry.name }}</span>
+      {{ photo(icons.get('level_' ~ entry.level), 'level') }}{% if entry.is_uploader %}<b class="up">UP</b>{% endif %}
+    </span>
+    <span class="message">{% if entry.pinned %}<span class="pinned">置顶</span>{% endif %}
+      {%- for text, emote, linked in message(entry) -%}
+        {%- if emote -%}{{ photo(emote, 'emote') }}
+        {%- elif linked -%}<span class="link">{{ text }}{{ icon('search', 11) }}</span>
+        {%- else -%}{{ text }}{%- endif -%}
+      {%- endfor -%}
+    </span>
+  </div>
+  {% if entry.pictures %}
+    <div class="pictures {{ 'single' if entry.pictures|length == 1 }}">
+      {% for picture in entry.pictures %}{{ photo(media(picture, 480)) }}{% endfor %}
+    </div>
+  {% endif %}
+  <div class="footer">
+    {% if entry.timestamp %}<span>{{ date(entry.timestamp)[:16] }}</span>{% endif %}
+    {% if entry.location %}<span>{{ entry.location }}</span>{% endif %}
+    <span>{{ icon('vote', 16) }}{% if entry.likes %}{{ count(entry.likes) }}{% endif %}</span>
+    <span class="dislike">{{ icon('vote', 16) }}</span>回复
+  </div>
+  {% for row in entry.replies %}{{ comment(row, true) }}{% endfor %}
+  {% if entry.reply_hint %}<div class="more">共{{ entry.reply_count }}条回复，点击查看</div>{% endif %}
+</div>
+{% endmacro %}
+{% set wide = related or episodes %}
+<body class="{{ 'wide' if wide else 'compact' }} {{ 'bangumi' if series }}">
+{% include 'symbols.html' %}
+<nav>
+  {{ photo(icons.logo, 'logo') }}
+  <span>首页{{ icon('down', 12) }}</span><span>番剧</span><span>直播</span><span>游戏中心</span><span>会员购</span><span>漫画</span><span>赛事</span>
+  {% if wide %}<span>投稿活动</span><span>下载客户端</span>{% endif %}
+  <div class="search">搜索{{ icon('search', 20) }}</div>
+  <div class="account">{{ icon('tv', 26) }}</div>
+  {% for symbol, label in [('vip','大会员'), ('mail','消息'), ('orbit','动态'), ('star','收藏'), ('history','历史'), ('upload','创作中心')] %}
+  <div class="menu">{{ icon(symbol) }}{{ label }}</div>
+  {% endfor %}
+  <div class="contribute">{{ icon('upload', 18) }}投稿</div>
+</nav>
+{% if not series %}
+<header>
+  <div class="heading">
+    <h1>{{ result.title }}</h1>
+    <div class="meta">
+      {% if info.weekly %}<span class="weekly">{{ photo(icons.weekly) }}{{ info.weekly }}</span>{% endif %}
+      {% if info.stat_scope %}<span>{{ info.stat_scope }}</span>{% endif %}
+      <span>{{ icon('play') }}{{ count(info.views) }}</span>
+      <span>{{ icon('dm') }}{{ count(info.danmaku) }}</span>
+      {% if info.online %}<span>{{ info.online }} 人在看</span>{% endif %}
+      {% if result.timestamp %}<span>{{ date(result.timestamp) }}</span>{% endif %}
+      {% if info.bvid %}<span>{{ info.bvid }}</span>{% endif %}
+      {% if info.aid %}<span>av{{ info.aid }}</span>{% endif %}
+      {% if info.notice %}<span>{{ icon('info') }}{{ info.notice }}</span>{% endif %}
+    </div>
+  </div>
+  {% if author %}
+  <div class="author">
+    {{ photo(media(author.avatar), 'face') }}
+    <div class="profile">
+      <div class="author-name"><strong style="color:{{ color(info.author_color) }}">{{ author.name }}</strong><span>{{ icon('mail', 15) }}发消息</span></div>
+      {% if author.description %}<div class="signature">{{ author.description }}</div>{% endif %}
+      <div class="follow">＋ 关注{% if info.followers is not none %} {{ count(info.followers) }}{% endif %}</div>
+    </div>
+  </div>
+  {% endif %}
+</header>
+{% endif %}
+<main>
+  {% if cover %}
+  <div class="player">
+    {{ photo(cover, 'cover') }}
+    <div class="player-bar">
+      {% if info.online %}<span><b>{{ info.online }}</b>人{{ '正' if series }}在看</span>{% endif %}
+      {{ icon('dm-on', 24) }}{{ icon('dm-settings', 24) }}
+      <div class="input">发个友善的弹幕见证当下<span>弹幕礼仪 〉</span><b>发送</b></div>
+    </div>
+  </div>
+  {% endif %}
+  <div class="toolbar">
+    {% for key, n in [('like', info.likes), ('coin', info.coins), ('favorite', info.favorites), ('share', info.shares)] %}
+    <div class="action"><i style="mask-image:url({{ icons[key] }})"></i>{{ count(n) }}</div>
+    {% endfor %}
+    {% if series %}<span class="watch">{{ icon('play', 22) }}一起看</span>{{ info.stat_scope }}
+    {% else %}<span>{{ icon('report', 22) }}稿件举报</span><span>{{ icon('note', 22) }}记笔记</span>{% endif %}
+    {{ icon('dots', 24) }}
+  </div>
+  {% if series %}
+  <section class="series">
+    {{ photo(media(series.poster, 420), 'poster') }}
+    <div class="series-info">
+      <div class="series-title"><h2>{{ result.title or series.title }}</h2><span>番剧频道</span><span>♡ 追番</span></div>
+      <p>{{ series.audience }}</p>
+      <p>{{ series.release }}{% if info.bvid %} · {{ info.bvid }}{% endif %}{% if info.aid %} · av{{ info.aid }}{% endif %}</p>
+      {% if series.cast %}<p class="cast">声优：{{ series.cast }}</p>{% endif %}
+      {% if series.synopsis %}<div class="synopsis">简介：{{ series.synopsis }}</div>{% endif %}
+      <div class="series-bottom">
+        {% if series.score %}<div class="rating"><div><b>{{ series.score }}</b>分</div>{{ series.rating_count }}</div>{% endif %}
+        {% if author %}<div class="publisher">{{ photo(media(author.avatar), 'face') }}{{ author.name }}<span>关注</span></div>{% endif %}
+      </div>
+    </div>
+  </section>
+  {% else %}
+  <section class="intro">
+    <div class="description">{{ result.text.removeprefix('简介 ') or '-' }}</div>
+    {% if info.tags %}<div class="tags">{% for tag in info.tags %}<span>{{ tag }}</span>{% endfor %}</div>{% endif %}
+    {% if result.extra_info %}<div class="summary"><strong>AI 总结</strong>{{ result.extra_info }}</div>{% endif %}
+  </section>
+  {% endif %}
+  <div class="comments-title"><h2>评论</h2>{{ info.comment_count }}<span>最热</span><i></i>最新</div>
+  <div class="compose"><div class="account">{{ icon('tv', 32) }}</div><span>发一条友善的评论</span></div>
+  {% for entry in info.comments %}{{ comment(entry) }}{% endfor %}
+</main>
+{% if wide %}
+<aside>
+  <div class="list-head">弹幕列表 {{ icon('dots', 16) }}{{ icon('down', 16) }}</div>
+  {% if episodes %}
+  <section class="episode-panel">
+    <h3>选集<span>共 {{ result.bangumi.episodes|length }} 话</span></h3>
+    {% if series.season_titles|length > 1 %}
+    <div class="tabs">
+      {% for title in series.season_titles %}<span class="{{ 'active' if title == series.current_season }}">{{ title }}</span>{% endfor %}
+    </div>
+    {% endif %}
+    <div class="episodes">
+      {% for ep in episodes %}
+      <div class="episode {{ 'current' if ep.id == result.bangumi.episode.id }}">
+        <span>{{ ep.number or ep.title }}</span>{% if ep.badge %}<b>{{ ep.badge }}</b>{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </section>
+  {% if series.extras %}
+  <section class="episode-panel">
+    <h3>{{ series.sections[0] }}</h3>
+    <div class="tabs">{% for title in series.sections %}<span class="{{ 'active' if loop.first }}">{{ title }}</span>{% endfor %}</div>
+    {% for label, title, thumb in series.extras %}
+    <div class="extra">{{ photo(media(thumb, 260)) }}<div>{{ label }}<br>{{ title }}</div></div>
+    {% endfor %}
+  </section>
+  {% endif %}
+  {% endif %}
+  {% if related %}
+  {% if series %}<h3 class="related-heading">相关推荐</h3>
+  {% else %}<h3>接下来播放<span>自动连播</span><i class="switch"></i></h3>{% endif %}
+  <div class="recommendations">
+    {% for video in related %}
+    <div class="related">
+      <div class="thumb">{{ photo(media(video.cover, 282)) }}{% if video.duration %}<span>{{ duration(video.duration) }}</span>{% endif %}</div>
+      <div class="video-info">
+        <div class="video-title">{{ video.title }}</div>
+        <div class="byline">{% if not series %}<b class="up">UP</b>{% endif %}{{ video.author }}</div>
+        <div class="stats">{{ icon('play', 18) }}{{ count(video.views) }}{{ icon('dm', 18) }}{{ count(video.danmaku) }}</div>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+</aside>
+{% endif %}
+</body>
+</html>

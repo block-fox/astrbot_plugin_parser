@@ -18,7 +18,7 @@ from ...models import Author, ImageContent, MediaSource, ParseResult, SendGroup,
 from ...models.bilibili import BangumiEpisode, BangumiOverview, BangumiSelection, BilibiliDetails
 from ...utils.transcode import transcode_video_audio_to_lc
 from .common import WEB_BASE_URL
-from .presentation import _number, _optional, _record, parse_comment
+from .presentation import _asset, _number, _optional, _record, hot_comments, related_videos
 
 if TYPE_CHECKING:
     from .parser import BilibiliParser, VideoStreams
@@ -138,7 +138,9 @@ class Bangumi:
         stats = _record(data.get("stat"))
         published = str(_record(data.get("publish")).get("pub_time") or "")[:4]
         rating_count = _record(data.get("rating")).get("count")
-        details.bangumi_overview = BangumiOverview(
+        seasons = [s for s in data.get("seasons") or () if _record(s).get("season_title")]
+        sections = [s for s in data.get("section") or () if _record(s).get("title")]
+        overview = BangumiOverview(
             title=title,
             poster=self._cover(season_cover),
             audience=" · ".join(filter(None, (
@@ -154,7 +156,17 @@ class Bangumi:
             synopsis=intro,
             score=str(score) if score is not None else "",
             rating_count=_count(rating_count, "人评分") if rating_count else "",
+            season_titles=tuple(str(s["season_title"]) for s in seasons),
+            current_season=next((
+                str(s["season_title"]) for s in seasons if s.get("season_id") == data.get("season_id")
+            ), ""),
+            sections=tuple(str(s["title"]) for s in sections),
         )
+        if sections:
+            for extra in (sections[0].get("episodes") or ())[:5]:
+                if image := _asset(_record(extra).get("cover"), self.parser.downloader):
+                    overview.extras.append((str(extra.get("title") or ""), str(extra.get("long_title") or ""), image))
+        details.bangumi_overview = overview
         uploader = _record(data.get("up_info"))
         author = (
             Author(str(uploader["uname"]), avatar=self._cover(cover_url(uploader.get("avatar"))))
@@ -195,14 +207,18 @@ class Bangumi:
         if episode is None or not episode.aid:
             return details
 
-        view, online, comments = await gather(
-            _optional(self._get("/x/web-interface/view", episode.url, params={"aid": episode.aid})),
+        episode_stats, online, comments, recommendations = await gather(
+            self._episode_stats(episode),
             _optional(self._get(
                 "/x/player/online/total", episode.url, params={"aid": episode.aid, "cid": episode.cid},
             )),
             self._comments(episode),
+            _optional(self._get(
+                "/pgc/season/web/related/recommend", episode.url, params={"season_id": data.get("season_id")},
+            )),
         )
-        episode_stats = _record(_record(view.get("data")).get("stat"))
+        related = _record(recommendations.get("data")) or _record(recommendations.get("result"))
+        details.related = related_videos(related.get("season") or (), self.parser.downloader, series=True)
         if episode_stats:
             details.stat_scope = ""
         for field, key in (
@@ -220,11 +236,20 @@ class Bangumi:
         comment_count = page.get("acount", cursor.get("all_count"))
         if comment_count is not None:
             details.comment_count = _number(comment_count)
-        details.comments = [
-            parse_comment(row, self.parser.downloader)
-            for row in (comments.get("replies") or [])[:3] if isinstance(row, dict)
-        ]
+        owner_id = _number(_record(data.get("up_info")).get("mid"))
+        details.comments = hot_comments(comments, self.parser.downloader, owner_id)
         return details
+
+    async def _episode_stats(self, episode: BangumiEpisode) -> dict:
+        response = await _optional(self._get(
+            "/pgc/season/episode/web/info", episode.url, params={"ep_id": episode.id},
+        ))
+        entry = _record(response.get("result")) or _record(response.get("data"))
+        stat = _record(entry.get("stat"))
+        if stat:
+            return {**stat, "danmaku": stat.get("dm", stat.get("danmaku", 0))}
+        view = await _optional(self._get("/x/web-interface/view", episode.url, params={"aid": episode.aid}))
+        return _record(_record(view.get("data")).get("stat"))
 
     async def _comments(self, episode: BangumiEpisode) -> dict:
         base = {"oid": episode.aid, "type": 1}

@@ -1,5 +1,7 @@
 """Shared data for Bilibili video cards and their copyable text."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from datetime import datetime, tzinfo
 
@@ -46,6 +48,10 @@ class BangumiOverview:
     synopsis: str
     score: str
     rating_count: str
+    season_titles: tuple[str, ...] = ()
+    current_season: str = ""
+    sections: tuple[str, ...] = ()
+    extras: list[tuple[str, str, BilibiliImage]] = field(default_factory=list)
 
     def text_lines(self) -> list[str]:
         return list(filter(None, (
@@ -62,6 +68,16 @@ class BangumiOverview:
 class BilibiliImage:
     url: str
     source: MediaSource
+
+
+@dataclass(slots=True)
+class RelatedVideo:
+    title: str
+    author: str
+    cover: BilibiliImage
+    duration: int
+    views: int
+    danmaku: int
 
 
 @dataclass(slots=True)
@@ -94,6 +110,10 @@ class BilibiliComment:
     card_name: str = ""
     card_number: str = ""
     replies: list["BilibiliComment"] = field(default_factory=list)
+    is_uploader: bool = False
+    pinned: bool = False
+    card_color: str = ""
+    links: tuple[str, ...] = ()
 
     @property
     def reply_hint(self) -> str:
@@ -155,6 +175,9 @@ class BilibiliDetails:
     cover: MediaSource | None = None
     stat_scope: str = ""
     bangumi_overview: BangumiOverview | None = None
+    followers: int | None = None
+    author_color: str = ""
+    related: list[RelatedVideo] = field(default_factory=list)
 
     def metadata(self, timestamp: int | None, zone: tzinfo) -> list[str]:
         return [value for value in (

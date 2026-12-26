@@ -64,7 +64,9 @@ _✨ 万能解析 ✨_
 
 ## 🎨 效果图
 
-插件默认启用 PIL 实现的通用媒体卡片渲染，效果图如下
+B 站视频和番剧使用 Playwright 离线排版。Windows 使用已安装的 Edge，Linux 请在 AstrBot 的 Python 环境中运行 `python -m playwright install --with-deps chromium --only-shell` 并安装中文字体。浏览器不可用时自动回退到 Pillow。
+
+通用媒体卡片使用 Pillow 渲染，效果图如下
 
 <div align="center">
 

@@ -579,6 +579,30 @@ async def test_bilibili_episode_returns_introduction(make_parser, http, response
 
 
 @pytest.mark.asyncio
+async def test_bilibili_episode_uses_episode_stats_and_season_audience(make_parser, monkeypatch):
+    parser = make_parser(BilibiliParser, video_quality="_720P", video_codec_list=["AVC"])
+    season = {
+        "season_id": 888,
+        "season_title": "Season",
+        "stat": {"views": 55000, "likes": 6000, "danmakus": 1200},
+        "episodes": [{"id": 812, "aid": 21, "cid": 22, "long_title": "Episode"}],
+    }
+
+    async def get(path, referer, *, params):
+        if path == "/pgc/view/web/season":
+            return {"code": 0, "result": season}
+        if path == "/pgc/season/episode/web/info" and params == {"ep_id": 812}:
+            return {"code": 0, "data": {"stat": {"view": 623, "dm": 42, "like": 78}}}
+        return {"code": 0, "data": {}}
+
+    monkeypatch.setattr(parser.bangumi, "_get", get)
+    result = await parser.bangumi.preview("ep", 812)
+    details = result.bilibili
+    assert (details.views, details.danmaku, details.likes) == (623, 42, 78)
+    assert details.bangumi_overview.audience.startswith("5.5 万播放")
+
+
+@pytest.mark.asyncio
 async def test_douyin_live_falls_back_to_public_page(
     make_parser, http, response, body_response
 ):
