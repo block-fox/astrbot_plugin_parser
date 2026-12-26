@@ -129,7 +129,7 @@ class BilibiliCard:
         font = _font(self.font_path, size)
         pos = (round(x), round(y + size / 2))
         self.pages[-1].commands.append(
-            lambda _, draw: draw.text(pos, text, fill=color, font=font, anchor="lm", stroke_width=int(bold))
+            lambda _, draw: draw.text(pos, text, fill=color, font=font, anchor="lm")
         )
 
     def box(self, x, y, w, h, color, radius=0):
@@ -165,13 +165,15 @@ class BilibiliCard:
                 hi = mid - 1
         return text[:lo] + "…"
 
-    def flow(self, text, left, right, size, color=INK, *, bold=False, start=None, emotes=None, links=()):
+    def flow(self, text, left, right, size, color=INK, *, bold=False, start=None, emotes=None,
+             links=(), link_titles=None, search_links=()):
         """Wrap rich text without splitting inline emotes or coloring unrelated text."""
         if not text:
             return
         line_height = size + 16
         x = start if start is not None else left
         emotes = emotes or {}
+        link_titles = link_titles or {}
         tokens = sorted(set(links).union(emotes) - {""}, key=len, reverse=True)
         pattern = "(" + "|".join(map(re.escape, tokens)) + ")" if tokens else ""
         self.room(line_height)
@@ -194,7 +196,8 @@ class BilibiliCard:
                 run = ""
                 run_x = x
                 shade = BLUE if part in links else color
-                for char in part:
+                display = link_titles.get(part, part)
+                for char in display:
                     advance = self.width(char, size)
                     if x + advance > right and x > left:
                         if run:
@@ -207,7 +210,27 @@ class BilibiliCard:
                     x += advance
                 if run:
                     self.label(run_x, self.y, run, size, shade, bold=bold)
+                if part in search_links:
+                    icon_size = max(15, round(size * .57))
+                    if x + icon_size + 4 > right and x > left:
+                        self.y += line_height
+                        self.room(line_height)
+                        x = left
+                    self.magnifier(x + 2, self.y + (size - icon_size) // 2, icon_size)
+                    x += icon_size + 7
         self.y += line_height
+
+    def magnifier(self, x, y, size):
+        line_width = max(2, round(size / 8))
+        circle = round(x), round(y), round(x + size * .65), round(y + size * .65)
+        handle = (round(x + size * .54), round(y + size * .54),
+                  round(x + size), round(y + size))
+        self.pages[-1].commands.append(
+            lambda _, draw: (
+                draw.ellipse(circle, outline=BLUE, width=line_width),
+                draw.line(handle, fill=BLUE, width=line_width),
+            )
+        )
 
     def top(self, result: ParseResult, info: BilibiliDetails, cover: MediaSource | None):
         author = result.author
@@ -474,24 +497,26 @@ class BilibiliCard:
         cursor += 56
         for shown, badge, color in ((entry.is_uploader, "UP", PINK), (entry.pinned, "置顶", BLUE)):
             if shown:
-                self.box(cursor, self.y + 5, 60, 34, color, 6)
+                badge_width = self.width(badge, 20) + 18
+                self.box(cursor, self.y + 5, badge_width, 32, color, 6)
                 self.label(cursor + 9, self.y + 11, badge, 20, "white", bold=True)
-                cursor += 72
+                cursor += badge_width + 12
         if not child and (card := self.path(entry.card)):
             self.picture(card, RIGHT - 220, self.y - 15, 78, 72, crop_alpha=True)
             if entry.card_number:
                 self.label(RIGHT - 130, self.y + 8, self.fit(entry.card_number, 20, 130), 20, _color(entry.card_color, MUTED))
         self.y += 8 if child else 57
         self.flow(entry.message, left, RIGHT, 28 if child else 31, start=cursor + 12 if child else left,
-                  links=entry.links, emotes=entry.emotes)
+                  links=entry.links, link_titles=entry.link_titles, search_links=entry.search_links,
+                  emotes=entry.emotes)
         if child and not entry.message:
             self.y += 54
         self.y += 8
         self.gallery(entry.pictures, left, entry.name)
         self.room(62)
-        meta = "    ".join(filter(None, (format_bilibili_time(entry.timestamp, self.zone), entry.location)))
+        meta = "  ·  ".join(filter(None, (format_bilibili_time(entry.timestamp, self.zone), entry.location)))
         self.label(left, self.y + 4, meta, 23, MUTED)
-        like_x = left + self.width(meta, 23) + 32
+        like_x = left + self.width(meta, 23) + (18 if meta else 0)
         self.icon("comment-like", like_x, self.y, 32, MUTED)
         self.label(like_x + 42, self.y + 4, _count(entry.likes), 23, MUTED)
         self.y += 62

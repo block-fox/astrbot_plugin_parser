@@ -11,7 +11,7 @@ from data.plugins.astrbot_plugin_parser.core.models.bilibili import (
     BilibiliComment, BilibiliDetails, BilibiliImage,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.presentation import (
-    fetch_danmaku, hot_comments, uploader_videos,
+    fetch_danmaku, hot_comments, parse_comment, uploader_videos,
 )
 from data.plugins.astrbot_plugin_parser.core.renderer.bilibili_card import PAGE_HEIGHT, WIDTH
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
@@ -26,6 +26,38 @@ def test_desktop_pin_and_reply_author(nested):
     assert [c.pinned for c in comments] == [True, False, False]
     assert comments[0].is_uploader and comments[0].replies[0].is_uploader
     assert not comments[1].is_uploader
+
+
+def test_comment_keeps_link_titles_search_markers_and_ip_location():
+    comment = parse_comment({
+        "member": {"uname": "UP"},
+        "content": {
+            "message": "av12345678 搜索词",
+            "jump_url": {
+                "av12345678": {"title": "视频标题", "state": 0},
+                "搜索词": {"title": "搜索词", "extra": {"is_word_search": True}},
+            },
+        },
+        "reply_control": {"location": "IP属地：福建"},
+    }, Mock())
+
+    assert comment.link_titles == {"av12345678": "视频标题", "搜索词": "搜索词"}
+    assert comment.search_links == ("搜索词",)
+    assert comment.location == "IP属地：福建"
+
+
+def test_card_flow_draws_search_magnifier_and_uses_unstroked_text(make_parser_config, plugin_dir):
+    from data.plugins.astrbot_plugin_parser.core.renderer.bilibili_card import BilibiliCard
+
+    cfg = make_parser_config("bilibili")
+    cfg.resource_dir = plugin_dir / "resources"
+    cfg.font_path = cfg.resource_dir / "HYSongYunLangHeiW-1.ttf"
+    card = BilibiliCard(cfg, {})
+    card.flow("av12345678 搜索词", 20, 500, 24, links=("av12345678", "搜索词"),
+              link_titles={"av12345678": "视频标题", "搜索词": "搜索词"}, search_links=("搜索词",))
+
+    card.pages[0].paint()
+    assert len(card.pages[0].commands) == 4
 
 
 def test_uploads_only_include_other_posts_from_the_same_account():

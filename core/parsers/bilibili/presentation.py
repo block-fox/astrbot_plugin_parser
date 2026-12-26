@@ -99,12 +99,24 @@ def parse_comment(
     card = card or _record(_record(member.get("user_sailing_v2")).get("cardbg"))
     fan = _record(card.get("fan"))
     number = " ".join(str(value) for value in (fan.get("num_prefix"), fan.get("num_desc")) if value) if fan.get("is_fan") else ""
+    jump_url = _record(content.get("jump_url"))
+    jump_titles = {}
+    search_links = []
+    for label, raw_info in jump_url.items():
+        if not label or not isinstance(raw_info, dict):
+            continue
+        title = unescape(str(raw_info.get("title") or "")).strip()
+        if title:
+            jump_titles[label] = title
+        if _record(raw_info.get("extra")).get("is_word_search"):
+            search_links.append(label)
+    location = str(_record(row.get("reply_control")).get("location") or "")
     return BilibiliComment(
         name=str(member.get("uname") or "B站用户"),
         message=str(content.get("message") or ""),
         timestamp=_number(row.get("ctime")) or None,
         level=_number(_record(member.get("level_info")).get("current_level")),
-        location=str(_record(row.get("reply_control")).get("location") or ""),
+        location=location,
         likes=_number(row.get("like")),
         reply_count=_number(row.get("rcount")),
         nickname_color=str(_record(member.get("vip")).get("nickname_color") or ""),
@@ -122,7 +134,9 @@ def parse_comment(
         card_name=str(card.get("name") or ""),
         card_number=number,
         card_color=str(fan.get("color") or ""),
-        links=tuple(label for label in _record(content.get("jump_url")) if label),
+        links=tuple(label for label in jump_url if label),
+        link_titles=jump_titles,
+        search_links=tuple(search_links),
         is_uploader=bool(owner_id and owner_id == _number(member.get("mid"))),
         replies=[
             parse_comment(reply, downloader, child=True, owner_id=owner_id)

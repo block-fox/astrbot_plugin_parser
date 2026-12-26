@@ -164,6 +164,8 @@ class BilibiliComment:
     pinned: bool = False
     card_color: str = ""
     links: tuple[str, ...] = ()
+    link_titles: dict[str, str] = field(default_factory=dict)
+    search_links: tuple[str, ...] = ()
 
     @property
     def reply_hint(self) -> str:
