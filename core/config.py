@@ -219,6 +219,7 @@ class SendConfig(ConfigNode):
     render_card: bool
     forward_threshold: int
     always_forward: bool
+    onebot_video_upload: bool
     onebot_media_base_url: str | None
     audio_to_file: bool
     show_download_fail_tip: bool

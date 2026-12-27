@@ -1,6 +1,8 @@
 """Test how chat delivery handles individual attachment failures."""
 
-from asyncio import Event, create_task, wait_for
+from asyncio import CancelledError, Event, create_task, gather, wait_for
+from base64 import b64decode
+from hashlib import sha256
 from typing import cast
 from unittest.mock import AsyncMock, Mock
 
@@ -14,6 +16,7 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
     AiocqhttpMessageEvent,
 )
 from data.plugins.astrbot_plugin_parser.core import sender as sender_module
+from data.plugins.astrbot_plugin_parser.core.downloaders.progress import DownloadProgress, current_download
 from data.plugins.astrbot_plugin_parser.core.exception import ParseException
 from data.plugins.astrbot_plugin_parser.core.models import (
     Author,
@@ -27,6 +30,7 @@ from data.plugins.astrbot_plugin_parser.core.models import (
 )
 from data.plugins.astrbot_plugin_parser.core.models.bilibili import BilibiliComment, BilibiliDetails
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
+from data.plugins.astrbot_plugin_parser.core.utils import onebot_video
 
 
 @pytest.mark.asyncio
@@ -805,3 +809,163 @@ async def test_search_candidate_send_and_recall_support_qq_official_group(
         "group_openid": "group-openid",
         "message_id": "sent-message-id",
     }
+
+
+@pytest.fixture
+def video_delivery(make_parser_config, monkeypatch, tmp_path):
+    config = make_parser_config("bilibili")
+    config.send.onebot_video_upload = True
+    config.send.onebot_media_base_url = "https://astrbot.example"
+    config.send.video_retry_times = 1
+    config.send.always_forward = True
+    sender = sender_module.MessageSender(config, ParserService(config))
+    path = tmp_path / "测试.mp4"
+    path.write_bytes(b"video-contents")
+    result = ParseResult(
+        Platform("bilibili", "B站"), send_video_directly=True,
+        send_groups=[SendGroup(), SendGroup([VideoContent(MediaSource.from_path(path))])],
+    )
+    monkeypatch.setattr(sender_module, "transcode_video_audio_to_lc", AsyncMock(return_value=path))
+    monkeypatch.setattr(sender_module, "sleep", AsyncMock())
+    monkeypatch.setattr(onebot_video, "_CHUNK_SIZE", 3)
+    register = AsyncMock(return_value="backup")
+    monkeypatch.setattr(sender_module.file_token_service, "register_file", register)
+    event = Mock(spec=AiocqhttpMessageEvent)
+    event.get_platform_id.return_value = "onebot"
+    event.get_self_id.return_value = "12345"
+    event.get_group_id.return_value = "67890"
+    event.is_private_chat.return_value = False
+    event.chain_result.side_effect = MessageChain
+    event.bot = Mock(send_group_msg=AsyncMock())
+    chunks = {}
+
+    async def upload(action, **params):
+        assert action == "upload_file_stream" and params["self_id"] == "12345"
+        stream = params["stream_id"]
+        if params.get("reset"):
+            chunks.pop(stream, None)
+            return None
+        if params.get("is_complete"):
+            content = b"".join(chunks[stream][i] for i in range(params["total_chunks"]))
+            assert content == path.read_bytes()
+            assert sha256(content).hexdigest() == params["expected_sha256"]
+            return {
+                "stream_id": stream, "status": "file_complete", "file_size": len(content),
+                "sha256": params["expected_sha256"],
+                "file_path": r"D:\测试 文件\upload" + "\\" + stream + "__" + params["filename"],
+            }
+        chunks.setdefault(stream, {})[params["chunk_index"]] = b64decode(params["chunk_data"])
+        return {"stream_id": stream, "status": "chunk_received"}
+
+    async def send(message):
+        await AiocqhttpMessageEvent.send_message(event.bot, message, is_group=True, session_id="67890")
+
+    event.bot.call_action = AsyncMock(side_effect=upload)
+    event.send.side_effect = send
+    return sender, result, event, path, register
+
+
+@pytest.mark.asyncio
+async def test_video_upload_uses_protocol_path_and_shares_only_unchanged_files(video_delivery):
+    sender, result, event, path, register = video_delivery
+    assert all(await gather(*(sender.send_parse_result(event, result) for _ in range(2))))
+    assert event.bot.call_action.await_count == 6
+    assert event.bot.send_group_msg.await_count == 2
+    source = event.bot.send_group_msg.await_args.kwargs["message"][0]["data"]["file"]
+    assert source.startswith("file:///D:/%E6%B5%8B%E8%AF%95%20%E6%96%87%E4%BB%B6/upload/")
+    assert source.endswith(".mp4")
+    path.write_bytes(b"new")
+    assert await sender.send_parse_result(event, result)
+    assert event.bot.call_action.await_count == 8
+    event.get_platform_id.return_value = "another"
+    assert await sender.send_parse_result(event, result)
+    assert event.bot.call_action.await_count == 10
+    register.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["unsupported", "checksum", "wrong_path", "rejected"])
+async def test_video_upload_falls_back_to_link(video_delivery, failure):
+    sender, result, event, path, register = video_delivery
+    upload = event.bot.call_action.side_effect
+    error = ActionFailed({"status": "failed", "retcode": 1400, "message": "unsupported"})
+
+    async def fail_upload(action, **params):
+        if failure == "unsupported":
+            raise error
+        response = await upload(action, **params)
+        if params.get("is_complete"):
+            if failure == "checksum":
+                response["sha256"] = "bad"
+            elif failure == "wrong_path":
+                response["file_path"] = "https://example.invalid/" + params["filename"]
+        return response
+
+    event.bot.call_action.side_effect = fail_upload
+    if failure == "rejected":
+        event.bot.send_group_msg.side_effect = [error, None]
+    assert await sender.send_parse_result(event, result)
+    register.assert_awaited_once_with(str(path), single_use=False)
+    assert event.bot.send_group_msg.await_count == (2 if failure == "rejected" else 1)
+    last = event.bot.send_group_msg.await_args.kwargs["message"]
+    assert last == [{"type": "video", "data": {"file": "https://astrbot.example/api/file/backup"}}]
+    if failure == "unsupported":
+        assert await sender.send_parse_result(event, result)
+        assert event.bot.call_action.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_staged_forward_keeps_preview_when_local_source_rejected(video_delivery):
+    sender, result, event, _, register = video_delivery
+    result.send_video_directly = False
+    result.merge_video_messages = True
+    upload = event.bot.call_action.side_effect
+    sent = []
+
+    async def action(name, **params):
+        if name == "upload_file_stream":
+            return await upload(name, **params)
+        assert name == "send_group_forward_msg"
+        sent.append(params["messages"][0]["data"]["content"][0]["data"]["file"])
+        if len(sent) == 1:
+            raise ActionFailed({"status": "failed", "retcode": 1400})
+        return {"message_id": 1}
+
+    event.bot.call_action.side_effect = action
+    assert await sender.send_parse_result(event, result)
+    assert sent[0].startswith("file:///D:/") and sent[1] == "https://astrbot.example/api/file/backup"
+    assert len(sent) == 2
+    register.assert_awaited_once()
+    event.bot.send_group_msg.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_upload_progress_and_cancel_reset_only_the_incomplete_stream(video_delivery):
+    sender, result, event, _, register = video_delivery
+    upload = event.bot.call_action.side_effect
+    stalled = Event()
+    reset = []
+
+    async def action(name, **params):
+        if params.get("reset"):
+            reset.append(params["stream_id"])
+        if params.get("chunk_index") == 1:
+            stalled.set()
+            await Event().wait()
+        return await upload(name, **params)
+
+    event.bot.call_action.side_effect = action
+    progress = DownloadProgress("测试")
+    scope = current_download.set(progress)
+    try:
+        task = create_task(sender.send_parse_result(event, result))
+        await wait_for(stalled.wait(), 3)
+        assert "正在上传到协议端" in progress.summary() and "\n已上传" in progress.summary()
+        task.cancel()
+        with pytest.raises(CancelledError):
+            await task
+    finally:
+        current_download.reset(scope)
+    assert reset == [event.bot.call_action.await_args_list[0].kwargs["stream_id"]]
+    register.assert_not_awaited()
+    event.bot.send_group_msg.assert_not_awaited()

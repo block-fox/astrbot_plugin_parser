@@ -199,6 +199,12 @@
                 },
                 "default": 2
             },
+            "onebot_video_upload": {
+                "description": "优先上传视频到 OneBot 协议端本地",
+                "hint": "通过 upload_file_stream 分块上传，在协议端校验并从本地发送。支持独立视频和聊天记录。上传失败时自动使用原发送方式，分机部署请保留下方媒体下载地址作为备用。",
+                "type": "bool",
+                "default": false
+            },
             "onebot_media_base_url": {
                 "description": "OneBot 媒体下载地址",
                 "hint": "OneBot 客户端与 AstrBot 分开部署时，填入客户端可访问的 AstrBot 面板根地址。视频和文件将通过临时链接传输。",

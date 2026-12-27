@@ -55,6 +55,7 @@ from .models import (
 )
 from .models.bilibili import BangumiSelection, BilibiliVideo
 from .service import ParserService
+from .utils.onebot_video import OneBotVideoUploader, StagedVideo
 from .utils.selection import SearchSelectionManager
 from .utils.transcode import transcode_video_audio_to_lc
 
@@ -73,13 +74,28 @@ async def _file_source(path: Path, media_base_url: str) -> str:
 
 class _RemoteOneBotVideo(Video):
     _media_base_url: str = PrivateAttr()
+    _staged: StagedVideo | None = PrivateAttr()
 
-    def __init__(self, path: Path, media_base_url: str):
+    def __init__(self, path: Path, media_base_url: str, staged: StagedVideo | None = None):
         path = path.resolve()
         super().__init__(file=path.as_uri(), path=str(path))
         self._media_base_url = media_base_url
+        self._staged = staged
+
+    def use_original_source(self, uploader: OneBotVideoUploader) -> bool:
+        if self._staged is None:
+            return False
+        uploader.discard(self._staged)
+        self._staged = None
+        return True
 
     async def to_dict(self) -> dict:
+        if self._staged and self._staged.expires > monotonic():
+            # A Windows path belongs to the protocol host. AstrBot's normal
+            # serializer would register it as a file on the Linux backend.
+            return {"type": "video", "data": {"file": self._staged.uri}}
+        if not self._media_base_url:
+            return await super().to_dict()
         # A quality variant can finish well before the rest of the forward.
         # Issue its download token when AstrBot serializes the outgoing action.
         source = await _file_source(Path(self.path or self.file), self._media_base_url)
@@ -113,6 +129,7 @@ class MessageSender:
         self.cfg = config
         self.service = service
         self.renderer = service.renderer
+        self.video_uploader = OneBotVideoUploader()
         self.search_selections = SearchSelectionManager(self.recall_search_candidates)
         self.previews: dict[
             tuple[str, str], tuple[float, BilibiliVideo | BangumiSelection]
@@ -259,6 +276,7 @@ class MessageSender:
         *,
         render_card: bool,
         media_base_url: str,
+        event: AstrMessageEvent | None = None,
     ) -> list[BaseMessageComponent]:
         """Build chat segments in send order, skipping failed attachments.
 
@@ -267,6 +285,7 @@ class MessageSender:
             contents: The parser's ordered content.
             render_card: Whether to prepend the result preview card.
             media_base_url: AstrBot download base URL for a remote OneBot client.
+            event: The destination for protocol-side video staging.
 
         Returns:
             The prepared chat segments, including optional failure notices.
@@ -326,8 +345,15 @@ class MessageSender:
                             segs.append(Plain(cont.alt))
                     case VideoContent() | DynamicContent():
                         path = await transcode_video_audio_to_lc(path)
-                        if media_base_url:
-                            segs.append(_RemoteOneBotVideo(path, media_base_url))
+                        staged = None
+                        if isinstance(event, AiocqhttpMessageEvent) and getattr(
+                            self.cfg.send, "onebot_video_upload", False
+                        ):
+                            staged = await self.video_uploader.stage(
+                                event.bot, event.get_platform_id(), event.get_self_id(), path,
+                            )
+                        if media_base_url or staged:
+                            segs.append(_RemoteOneBotVideo(path, media_base_url, staged))
                         else:
                             segs.append(Video.fromFileSystem(str(path)))
                     case AudioContent() if not self.cfg.send.audio_to_file:
@@ -446,7 +472,7 @@ class MessageSender:
 
         async def prepare(group: SendGroup) -> list[list[BaseMessageComponent]]:
             segments = await self._build_segments(
-                result, group.contents, render_card=False, media_base_url=media_base_url,
+                result, group.contents, render_card=False, media_base_url=media_base_url, event=event,
             )
             logger.debug(
                 "Bilibili video preparation took %.2fs (%s)",
@@ -472,6 +498,7 @@ class MessageSender:
                 preview.contents,
                 render_card=self.cfg.send.render_card if preview.render_card is None else preview.render_card,
                 media_base_url=media_base_url,
+                event=event,
             )
             chains = [[segment] for segment in preview_segments]
             if preview.copy_card_text and (sections := self._copyable_sections(result)):
@@ -599,6 +626,9 @@ class MessageSender:
         chains: list[list[BaseMessageComponent]],
     ) -> bool:
         forwarded = await self._send_onebot_forward(event, result, chains)
+        if forwarded is False and self._restore_video_sources(chains):
+            # Retry the intact forward first to retain the quotable preview.
+            forwarded = await self._send_onebot_forward(event, result, chains)
         if forwarded is not False:
             return bool(forwarded)
 
@@ -627,6 +657,14 @@ class MessageSender:
         ) is True
         return await self._send_chains(event, standalone) and preview_sent
 
+    def _restore_video_sources(self, chains: list[list[BaseMessageComponent]]) -> bool:
+        changed = False
+        for chain in chains:
+            for segment in chain:
+                if isinstance(segment, _RemoteOneBotVideo) and segment.use_original_source(self.video_uploader):
+                    changed = True
+        return changed
+
     async def _send_chains(
         self, event: AstrMessageEvent, chains: list[list[BaseMessageComponent]]
     ) -> bool:
@@ -639,13 +677,18 @@ class MessageSender:
             for attempt in range(retries + 1):
                 try:
                     # Serialize on every attempt to renew the OneBot media URL.
+                    started = monotonic()
                     await event.send(event.chain_result(chain))
+                    if len(chain) == 1 and isinstance(chain[0], _RemoteOneBotVideo):
+                        logger.info("OneBot video delivery took %.2fs", monotonic() - started)
                     break
                 except Exception as exc:
                     logger.warning(
                         "Parser send attempt %s/%s failed (%s), segments=%s",
                         attempt + 1, retries + 1, type(exc).__name__, self._collect_seg_meta(chain),
                     )
+                    if isinstance(exc, ActionFailed):
+                        self._restore_video_sources([chain])
                     if attempt == retries:
                         all_sent = False
                         break
@@ -691,6 +734,7 @@ class MessageSender:
                 group.contents,
                 render_card=render_card,
                 media_base_url=media_base_url,
+                event=event,
             )
             chains: list[list[BaseMessageComponent]] = []
             chain: list[BaseMessageComponent] = []
@@ -735,7 +779,7 @@ class MessageSender:
                 forward,
                 node_name=result.platform.display_name,
                 # Some remote OneBot clients reject video nodes.
-                send_video_separately=bool(media_base_url),
+                send_video_separately=bool(media_base_url or getattr(self.cfg.send, "onebot_video_upload", False)),
             )
             sent = await self._send_chains(event, chains)
             all_sent = all_sent and sent
