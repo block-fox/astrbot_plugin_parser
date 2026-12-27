@@ -5,9 +5,10 @@ from base64 import b64decode
 from io import BytesIO
 from dataclasses import replace
 from types import MethodType, SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
+from aiocqhttp.exceptions import ActionFailed, NetworkError
 from astrbot.api.event import MessageChain
 from astrbot.core.message.components import Plain, Reply, Video
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
@@ -39,6 +40,7 @@ from data.plugins.astrbot_plugin_parser.core.parsers.bilibili.parser import (
     VideoStreams,
 )
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
+from data.plugins.astrbot_plugin_parser.core.utils import video_delivery
 from data.plugins.astrbot_plugin_parser.main import ParserPlugin
 
 PART = BilibiliVideo("BV1wHCNz1EhS", 1, 123, 45)
@@ -368,29 +370,148 @@ async def test_requested_video_retry_only_resends_native_video(
     monkeypatch.setattr(parser, "estimate_download", AsyncMock(return_value=1024))
     sent = []
 
-    async def send(message):
-        if isinstance(message, str):
-            if "发送失败" in message:
-                sent.append(message)
-            return
-        video, = message.chain
-        assert isinstance(video, Video)
-        sent.append("video")
+    async def send_video(action, **params):
+        assert action == "send_group_msg"
+        video, = params["message"]
+        assert video["type"] == "video"
+        sent.append(video)
         if len(sent) <= failures:
-            raise TimeoutError
+            raise ActionFailed({"retcode": 1400, "wording": "invalid source"})
+        return {"message_id": -10}
 
-    event.send.side_effect = send
+    event.bot.call_action.side_effect = send_video
     plugin.sender.previews[(event.unified_msg_origin, "5")] = (float("inf"), PART)
     await reply(plugin, event, "1", quote=5)
     await reply(plugin, event, "1")
     await reply(plugin, event, "确认下载")
     await gather(*(request.task for request in plugin.video_requests.values()))
     download.assert_awaited_once()
-    assert sent[:attempts] == ["video"] * attempts
-    if failures >= attempts:
-        assert len(sent) == attempts + 1 and "发送失败" in sent[-1]
+    assert len(sent) == attempts
+    failure = any("发送失败" in str(call.args[0]) for call in event.send.await_args_list)
+    assert failure is (failures >= attempts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("private, outcome, elapsed, duration", [
+    (False, "delayed", 192, "3 分钟 12 秒"),
+    (True, "delayed", 4560, "1 小时 16 分钟"),
+    (False, "receipt", 12, "12 秒"),
+    (False, "empty_receipt", 192, "3 分钟 12 秒"),
+    (False, "adapter_timeout", 192, "3 分钟 12 秒"),
+    (False, "uncertain", 192, ""),
+    (False, "notice_error", 12, "12 秒"),
+])
+async def test_download_receipt_uses_confirmation_and_final_artifact(
+    setup_chat, monkeypatch, tmp_path, private, outcome, elapsed, duration,
+):
+    plugin, parser, event = setup_chat
+    event.is_private_chat.return_value = private
+    event.message_obj = SimpleNamespace(message_id=-90)
+    original = tmp_path / "input.mp4"
+    original.write_bytes(b"video")
+    final = tmp_path / "finished.mp4"
+    final.write_bytes(b"final" * 256_000)
+    monkeypatch.setattr(delivery, "transcode_video_audio_to_lc", AsyncMock(return_value=final))
+    monkeypatch.setattr(parser, "_download_selected", AsyncMock(return_value=original))
+    monkeypatch.setattr(parser, "download_options", AsyncMock(return_value=(HD,)))
+    monkeypatch.setattr(parser, "estimate_download", AsyncMock(return_value=1024))
+    monkeypatch.setattr(delivery, "time", lambda: 1000)
+    monkeypatch.setattr(video_delivery, "CONFIRM_SECONDS", 0.01 if outcome == "uncertain" else 5)
+    monkeypatch.setattr(video_delivery, "POLL_INTERVAL", 0)
+    url = "https://multimedia.nt.qq.com.cn/download?fileid=example"
+    history_calls = 0
+    target = {"user_id": "102"} if private else {"group_id": "100"}
+    event_fields = {"message_type": "private", "target_id": 102} if private else {"group_id": 100}
+    video_source = final.resolve().as_uri()
+
+    def message(mid, *, sender=101, time=1001, file=video_source):
+        return {"message_id": mid, "user_id": sender, "time": time, **event_fields,
+                "message": [{"type": "video", "data": {"file": file}}]}
+
+    async def match_sample(_session, candidate, size, samples):
+        assert size == final.stat().st_size
+        assert all(final.read_bytes()[offset:offset+len(sample)] == sample for offset, sample in samples.items())
+        return True if candidate == url else None
+
+    async def action(name, **params):
+        nonlocal history_calls
+        if name == "get_msg":
+            assert params == {"self_id": "101", "message_id": -14}
+            return {"message": [{"type": "video", "data": {"file": "nya.mp4", "url": url}}]}
+        assert params["self_id"] == "101"
+        assert all(params[key] == value for key, value in target.items())
+        if name.startswith("send_"):
+            assert name == ("send_private_msg" if private else "send_group_msg")
+            assert params["message"] == [{"type": "video", "data": {"file": video_source}}]
+            current_download.get().started_at = 500 - elapsed
+            if outcome in {"receipt", "notice_error"}:
+                return {"message_id": -12}
+            if outcome == "empty_receipt":
+                return None
+            if outcome == "adapter_timeout":
+                raise ActionFailed({"retcode": 100, "wording": "发送消息超时"})
+            raise NetworkError("WebSocket API call timeout")
+        assert name == ("get_friend_msg_history" if private else "get_group_msg_history")
+        assert current_download.get().stage == "正在确认 QQ 投递"
+        history_calls += 1
+        messages = [message(-11, time=900), message(-12, sender=103), message(-13)]
+        if history_calls >= 2 and outcome != "uncertain":
+            messages.append(message(-14, file="nya.mp4"))
+        return {"messages": messages}
+
+    async def send_notice(message):
+        if outcome == "notice_error" and isinstance(message, MessageChain):
+            raise RuntimeError("lost notice")
+
+    date = Mock(return_value=500)
+    monkeypatch.setattr("data.plugins.astrbot_plugin_parser.main.monotonic", date)
+    monkeypatch.setattr(video_delivery, "_matches_qq_video", match_sample)
+    event.bot.call_action.side_effect = action
+    event.send.side_effect = send_notice
+    route = video_delivery.OneBotVideoTarget.from_event(event)
+    plugin.sender._video_receipts[(event.unified_msg_origin, route)] = {"-13": delivery.monotonic()}
+    plugin.sender.previews[(event.unified_msg_origin, "5")] = (float("inf"), PART)
+    await reply(plugin, event, "1", quote=5)
+    await reply(plugin, event, "1")
+    await reply(plugin, event, "确认下载")
+    await gather(*(request.task for request in plugin.video_requests.values()))
+    sends = [call for call in event.bot.call_action.await_args_list if call.args[0].startswith("send_")]
+    assert len(sends) == 1
+    if outcome == "uncertain":
+        assert "暂未确认 QQ 投递" in event.send.await_args.args[0]
     else:
-        assert len(sent) == attempts
+        reference, summary = event.send.await_args.args[0].chain
+        assert isinstance(reference, Reply) and reference.id == "-90"
+        assert summary.text == f"视频下载成功，大小 1.28 MB，耗时 {duration}"
+    assert not any("发送失败" in str(call.args[0]) or "处理失败" in str(call.args[0]) for call in event.send.await_args_list)
+    if outcome in {"delayed", "empty_receipt", "adapter_timeout"}:
+        assert history_calls >= 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("start", "total", "body", "status", "expected"), [
+    (12, 24, b"abc", 206, True),
+    (12, 24, b"xyz", 206, False),
+    (12, 25, b"abc", 206, False),
+    (12, 24, b"abc", 200, None),
+    (11, 24, b"abc", 206, None),
+])
+async def test_qq_video_range_sample_comparison(start, total, body, status, expected):
+    url = "https://multimedia.nt.qq.com.cn/download?fileid=example"
+    response = Mock(
+        headers={"Content-Range": f"bytes {start}-{start + 2}/{total}"},
+        status=status,
+        content=Mock(readexactly=AsyncMock(return_value=body)),
+    )
+    session = MagicMock()
+    session.get.return_value.__aenter__.return_value = response
+    assert await video_delivery._matches_qq_video(session, url, 24, {12: b"abc"}) is expected
+    session.get.assert_called_once_with(
+        url, headers={"Range": "bytes=12-14", "Accept-Encoding": "identity"}, allow_redirects=False,
+    )
+    session.get.reset_mock()
+    assert await video_delivery._matches_qq_video(session, "https://example.net/a", 24, {12: b"abc"}) is None
+    session.get.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -1,15 +1,16 @@
 """Deliver parsed results to chat."""
 
 import base64
-from asyncio import create_task, gather, sleep
+from asyncio import Lock, create_task, gather, sleep
 from contextlib import aclosing
 from itertools import groupby
 from pathlib import Path
 from re import sub
-from time import monotonic
+from time import monotonic, time
+from weakref import WeakValueDictionary
 
 import botpy.message
-from aiocqhttp.exceptions import ActionFailed
+from aiocqhttp.exceptions import ActionFailed, ApiNotAvailable, HttpFailed
 from botpy.http import Route
 from pydantic.v1 import PrivateAttr
 
@@ -58,6 +59,7 @@ from .service import ParserService
 from .utils.onebot_video import OneBotVideoUploader, StagedVideo
 from .utils.selection import SearchSelectionManager
 from .utils.transcode import transcode_video_audio_to_lc
+from .utils.video_delivery import CONFIRM_SECONDS, OneBotVideoTarget, message_id
 
 VIDEO_PROMPT = "需要更高清的视频，引用这条消息回复1，需要有弹幕的回复2（不需要@机器人）"
 BANGUMI_PROMPT = "需要下载本集，引用这条消息回复1，需要有弹幕的回复2，查看其他剧集回复3（不需要@机器人）"
@@ -130,6 +132,8 @@ class MessageSender:
         self.service = service
         self.renderer = service.renderer
         self.video_uploader = OneBotVideoUploader()
+        self._video_send_locks: WeakValueDictionary[tuple[str, OneBotVideoTarget], Lock] = WeakValueDictionary()
+        self._video_receipts: dict[tuple[str, OneBotVideoTarget], dict[str, float]] = {}
         self.search_selections = SearchSelectionManager(self.recall_search_candidates)
         self.previews: dict[
             tuple[str, str], tuple[float, BilibiliVideo | BangumiSelection]
@@ -492,7 +496,22 @@ class MessageSender:
                     await progress.wait()
                     progress.sending = True
                     progress.stage = "已下载，正在发送到 QQ"
-                return await self._send_chains(event, [chain for batch in batches for chain in batch])
+                all_sent = True
+                for chain in (chain for batch in batches for chain in batch):
+                    (video,) = chain
+                    try:
+                        size = Path(video.path).stat().st_size if video.path else 0
+                    except OSError:
+                        logger.warning("Requested video is missing before sending")
+                        return False
+                    if isinstance(event, AiocqhttpMessageEvent):
+                        sent = await self._send_requested_onebot_video(event, video, size)
+                    else:
+                        sent = await self._send_chains(event, [chain])
+                    if sent and progress:
+                        progress.sent_video_bytes += size
+                    all_sent = all_sent and sent
+                return all_sent
             preview_segments = await self._build_segments(
                 result,
                 preview.contents,
@@ -665,6 +684,83 @@ class MessageSender:
                     changed = True
         return changed
 
+    def _video_retries(self) -> int:
+        setting = getattr(self.cfg.send, "video_retry_times", None)
+        return max(0, 3 if setting is None else setting)
+
+    async def _send_requested_onebot_video(
+        self,
+        event: AiocqhttpMessageEvent,
+        video: Video,
+        size: int,
+    ) -> bool:
+        target = OneBotVideoTarget.from_event(event)
+        key = (event.unified_msg_origin, target)
+        lock = self._video_send_locks.setdefault(key, Lock())
+        if lock.locked() and (progress := current_download.get()):
+            progress.stage = "等待本会话的上一条视频完成投递"
+        async with lock:
+            return await self._deliver_onebot_video(event, target, video, size)
+
+    async def _deliver_onebot_video(
+        self, event: AiocqhttpMessageEvent, target: OneBotVideoTarget, video: Video, size: int,
+    ) -> bool:
+        action = "send_group_msg" if target.group else "send_private_msg"
+        # Keep receipts scoped to this platform, account and conversation.
+        expired = monotonic() - CONFIRM_SECONDS - 180
+        for key, receipts in list(self._video_receipts.items()):
+            for mid, observed in list(receipts.items()):
+                if observed < expired:
+                    receipts.pop(mid)
+            if not receipts and key not in self._video_send_locks:
+                self._video_receipts.pop(key)
+        known = self._video_receipts.setdefault((event.unified_msg_origin, target), {})
+        progress = current_download.get()
+        if progress:
+            progress.stage = "已下载，正在发送到 QQ"
+        retries = self._video_retries()
+        event.should_call_llm(False)
+        for attempt in range(retries + 1):
+            segment = await video.to_dict()
+            since = int(time())
+            started = monotonic()
+            try:
+                response = await event.bot.call_action(action, **target.params(), message=[segment])
+            except (OSError, HttpFailed):
+                # The protocol host may still be processing the original send.
+                pass
+            except (ActionFailed, ApiNotAvailable) as exc:
+                wording = ""
+                if isinstance(exc, ActionFailed):
+                    wording = " ".join(str(exc.result.get(field, "")) for field in ("wording", "message"))
+                if not any(word in wording.lower() for word in ("timeout", "timed out", "超时")):
+                    self._restore_video_sources([[video]])
+                    logger.warning("OneBot rejected requested video send (%s/%s)", attempt + 1, retries + 1)
+                    if attempt == retries:
+                        return False
+                    if progress:
+                        progress.stage = f"正在重试发送视频（{attempt + 1}/{retries}）"
+                    await sleep(min(2 ** attempt, 8))
+                    continue
+            else:
+                if mid := message_id(response):
+                    known[mid] = monotonic()
+                    logger.info("OneBot video delivery took %.2fs", monotonic() - started)
+                    return True
+            if progress:
+                progress.stage = "正在确认 QQ 投递"
+            if video.path and size:
+                mid = await target.confirm(
+                    event, Path(video.path), size, segment["data"].get("file", ""), since, known,
+                )
+                if mid:
+                    known[mid] = monotonic()
+                    return True
+            if progress:
+                progress.delivery_unconfirmed = True
+            return False
+        return False
+
     async def _send_chains(
         self, event: AstrMessageEvent, chains: list[list[BaseMessageComponent]]
     ) -> bool:
@@ -672,8 +768,7 @@ class MessageSender:
         for chain in chains:
             retries = 0
             if len(chain) == 1 and isinstance(chain[0], Video):
-                setting = getattr(self.cfg.send, "video_retry_times", None)
-                retries = max(0, 3 if setting is None else setting)
+                retries = self._video_retries()
             for attempt in range(retries + 1):
                 try:
                     # Serialize on every attempt to renew the OneBot media URL.

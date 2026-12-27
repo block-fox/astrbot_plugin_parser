@@ -775,8 +775,10 @@ class ParserPlugin(Star):
                 result = await bangumi.download(selection.episode, option, danmaku=True)
             else:
                 result = await bangumi.download(selection.episode, option)
-            if not await self.sender.send_parse_result(event, result):
-                await event.send(event.plain_result("本集视频发送失败，请重新选择本集重试"))
+            sent = await self.sender.send_parse_result(event, result)
+            await self._report_video_delivery(
+                event, progress, sent, "本集视频发送失败，请重新选择本集重试",
+            )
         except ParseException as exc:
             await event.send(event.plain_result(exc.message))
         except Exception as exc:
@@ -844,8 +846,8 @@ class ParserPlugin(Star):
                 f"正在准备 {progress.title}，发送 {prefix}下载进度 查看进度。"
             ))
             result = await self.service.bilibili().requested_video(part, option, danmaku=danmaku)
-            if not await self.sender.send_parse_result(event, result):
-                await event.send(event.plain_result("视频发送失败，请稍后重试。"))
+            sent = await self.sender.send_parse_result(event, result)
+            await self._report_video_delivery(event, progress, sent, "视频发送失败，请稍后重试。")
         except ParseException as exc:
             await event.send(event.plain_result(exc.message))
         except Exception as exc:  # noqa: BLE001 - report background task failures without signed URLs
@@ -856,6 +858,33 @@ class ParserPlugin(Star):
         finally:
             current_download.reset(scope)
             self.video_requests.pop(job, None)
+
+    async def _report_video_delivery(
+        self, event: AstrMessageEvent, progress: DownloadProgress, sent: bool, failure: str,
+    ) -> None:
+        try:
+            if sent and progress.sent_video_bytes:
+                elapsed = max(0, round(monotonic() - progress.started_at))
+                hours, remainder = divmod(elapsed, 3600)
+                minutes, seconds = divmod(remainder, 60)
+                if hours:
+                    duration = f"{hours} 小时 {minutes} 分钟"
+                elif minutes:
+                    duration = f"{minutes} 分钟 {seconds} 秒"
+                else:
+                    duration = f"{seconds} 秒"
+                text = f"视频下载成功，大小 {progress.sent_video_bytes / 1_000_000:.2f} MB，耗时 {duration}"
+                confirmation_id = getattr(getattr(event, "message_obj", None), "message_id", None)
+                if isinstance(event, AiocqhttpMessageEvent) and confirmation_id:
+                    await event.send(event.chain_result([Reply(id=confirmation_id), Plain(text)]))
+                else:
+                    await event.send(event.plain_result(text))
+            elif progress.delivery_unconfirmed:
+                await event.send(event.plain_result("视频已下载，暂未确认 QQ 投递，请留意聊天记录。"))
+            elif not sent:
+                await event.send(event.plain_result(failure))
+        except Exception as exc:  # noqa: BLE001 - the delivery result is already known
+            logger.warning("Could not send the Bilibili delivery notice: %s", type(exc).__name__)
 
     async def _handle_preview_reply(
         self, event: AiocqhttpMessageEvent, reply: Reply, text: str

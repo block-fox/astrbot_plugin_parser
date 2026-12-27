@@ -4,6 +4,7 @@ from asyncio import Event
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from time import monotonic
 
 from aiohttp import ClientResponse
 
@@ -26,6 +27,9 @@ class DownloadProgress:
         self._responses: set[ClientResponse] = set()
         self.generation = 0
         self.sending = False
+        self.started_at = monotonic()
+        self.sent_video_bytes = 0
+        self.delivery_unconfirmed = False
         self.encoding_duration = 0.0
         self.encoded_seconds = 0.0
 
